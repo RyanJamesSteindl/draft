@@ -20,7 +20,8 @@ import numpy as np
 
 from draft.tasks.quadruped.speed_limits import REF_LEG_LENGTH, _resolve_robot_xml
 
-#: Order sets the order of per-foot observations and sensors.
+#: Order of per-foot sites and observations. NOT the order of a contact sensor's data:
+#: mjlab lists sensor primaries in model order. Use gait.contact_by_leg for contact data.
 LEGS = ("left_front", "right_front", "left_mid", "right_mid", "left_rear", "right_rear")
 #: The leg whose dimensions stand for all six (they are identical by construction).
 REF_LEG = "left_front"

@@ -39,8 +39,32 @@ if TYPE_CHECKING:
 
 TRIPOD_A = ("left_front", "right_mid", "left_rear")
 TRIPOD_B = ("right_front", "left_mid", "right_rear")
-#: 1 where a foot (in LEGS order, the contact sensor's order) belongs to tripod A.
+#: 1 where a foot (in LEGS order) belongs to tripod A.
 _IN_A = torch.tensor([leg in TRIPOD_A for leg in LEGS])
+
+
+def contact_by_leg(env: "ManagerBasedRlEnv", sensor_name: str, field: str = "found") -> torch.Tensor:
+    """A foot contact sensor's ``field`` per foot, in LEGS order: [B, 6, ...].
+
+    mjlab orders a sensor's primaries as the model lists the geoms, not as the
+    pattern tuple lists them, so the raw data is NOT in LEGS order (found 29 Nov
+    2026: the tripod reward had grouped LF+RM+RR against LM+LR+RF since 25 Nov).
+    Always index per-foot contact data through this, by name."""
+    sensor = env.scene.sensors[sensor_name]
+    perm = getattr(sensor, "_legs_perm", None)
+    if perm is None:
+        names = list(sensor.primary_names)
+        idx = []
+        for leg in LEGS:
+            hit = [i for i, n in enumerate(names) if n.split("/")[-1].startswith(f"{leg}_")]
+            if len(hit) != 1:
+                raise ValueError(f"sensor {sensor_name}: expected one primary for {leg}, got {names}")
+            idx.append(hit[0])
+        perm = torch.tensor(idx, dtype=torch.long)
+        sensor._legs_perm = perm
+    data = getattr(sensor.data, field)
+    data = data.reshape(data.shape[0], len(perm), *data.shape[2:]) if data.dim() >= 2 else data
+    return data[:, perm.to(data.device)]
 
 
 def gait_phase(env: "ManagerBasedRlEnv", frequency_hz: float | None,
@@ -71,8 +95,7 @@ def tripod_contact_match(
     min_support: int = 0,
 ) -> torch.Tensor:
     """Reward in [0, 1]: fraction of feet whose contact matches the tripod schedule."""
-    found = env.scene.sensors[sensor_name].data.found
-    contact = found.reshape(found.shape[0], -1) > 0                     # [B, 6]
+    contact = contact_by_leg(env, sensor_name) > 0                       # [B, 6], LEGS order
     phase = gait_phase(env, frequency_hz, command_name).unsqueeze(-1)                 # [B, 1]
     in_a = _IN_A.to(contact.device).unsqueeze(0)                        # [1, 6]
     # Stance window per foot: starts at -o (tripod A) or 0.5 - o (B), lasts `duty`.
@@ -112,8 +135,8 @@ def touchdown_ground_speed(
     faster than ``v_land``. Summed over feet; use a negative weight."""
     asset = env.scene["robot"]
     ids = [asset.site_names.index(n) for n in foot_sites]
-    found = env.scene.sensors[sensor_name].data.found
-    contact = found.reshape(found.shape[0], -1) > 0                              # [B, F]
+    assert tuple(foot_sites) == tuple(f"{leg}_foot" for leg in LEGS), "foot_sites must be in LEGS order"
+    contact = contact_by_leg(env, sensor_name) > 0                               # [B, F], LEGS order
     h = env.scene.sensors[height_sensor_name].data.heights - foot_radius          # [B, F]
     near = (~contact) & (h < window)
     v = asset.data.site_lin_vel_w[:, ids, :]                                      # [B, F, 3]
@@ -148,8 +171,7 @@ def support_shortfall(env: "ManagerBasedRlEnv", sensor_name: str, command_name: 
     with the cost weight below the tracking weight, walking with a shortfall
     still scores above standing. (M3 pilots ovD/ovE stalled without this.)
     """
-    found = env.scene.sensors[sensor_name].data.found
-    contact = found.reshape(found.shape[0], -1) > 0
+    contact = contact_by_leg(env, sensor_name) > 0                     # only counted; order kept for clarity
     cmd = env.command_manager.get_command(command_name)
     moving = (torch.norm(cmd[:, :2], dim=1) + torch.abs(cmd[:, 2])) > command_threshold
     cost = (moving & (contact.sum(dim=-1) < min_support)).float()

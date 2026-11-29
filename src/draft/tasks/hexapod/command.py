@@ -78,7 +78,10 @@ def support_height(env: "ManagerBasedRlEnv", contact_sensor: str, foot_sites: Se
     ids = [asset.site_names.index(n) for n in foot_sites]
     rel = asset.data.site_pos_w[:, ids, :] - asset.data.root_link_pos_w[:, None, :]  # [B, F, 3]
     gz = rel[..., 2] - foot_radius
-    w = (env.scene.sensors[contact_sensor].data.found.reshape(rel.shape[0], -1) > 0).float()
+    from draft.tasks.hexapod.gait import contact_by_leg
+    from draft.tasks.hexapod.legs import LEGS
+    assert tuple(foot_sites) == tuple(f"{leg}_foot" for leg in LEGS), "foot_sites must be in LEGS order"
+    w = (contact_by_leg(env, contact_sensor) > 0).float()                         # LEGS order, as the sites
     n = w.sum(-1)
     mean = -(w * gz).sum(-1) / n.clamp(min=1)
     X = torch.stack((torch.ones_like(gz), rel[..., 0], rel[..., 1]), dim=-1)      # [B, F, 3]
