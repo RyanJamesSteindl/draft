@@ -130,6 +130,7 @@ def make_base_env_cfg(
     support_gated: bool = False,
     stance_feet: dict[str, list[float]] | None = None,
     stance_height: float | None = None,
+    stance_by_height: dict[str, dict[str, list[float]]] | None = None,
     gait_shaping_from: int = 0,
 ) -> tuple[ManagerBasedRlEnvCfg, BaseCtx]:
     """Shared gentle-terrain natural-gait env cfg + a context object.
@@ -164,7 +165,9 @@ def make_base_env_cfg(
     (scaled per foot like air_time), target sweep ``touchdown_alpha`` x command.
     ``support_penalty`` (0 = off): gait.py's support_shortfall cost (fewer than
     3 feet down while moving); ``support_gated`` scales it by the speed-tracking
-    kernel, so stepping in place cannot dodge it. ``stance_feet`` (None = the nominal crouch):
+    kernel, so stepping in place cannot dodge it. ``stance_by_height`` (off by default): {height:
+    {leg: [x, y]}}; the action's default-pose offset is then interpolated by the commanded height
+    (pose_action.py) instead of fixed. ``stance_feet`` (None = the nominal crouch):
     per-leg foot x, y in the trunk frame for the default pose, solved at ``stance_height``, which
     also becomes the spawn height (only with a height command, where nothing else reads it).
     ``gait_shaping_from``: the iteration at which
@@ -258,6 +261,19 @@ def make_base_env_cfg(
     joint_pos_action = cfg.actions["joint_pos"]
     assert isinstance(joint_pos_action, JointPositionActionCfg)
     joint_pos_action.scale = _ACTION_SCALE
+    if stance_by_height is not None:
+        # The action's default-pose offset follows the commanded height (pose_action.py): one
+        # pose per height, each with the feet at that height's stance centres.
+        if height_range is None:
+            raise ValueError("stance_by_height needs a height command (height_range)")
+        from draft.tasks.hexapod.legs import stance_from_feet
+        from draft.tasks.hexapod.pose_action import HeightPoseActionCfg
+        hs = sorted(stance_by_height, key=float)
+        cfg.actions["joint_pos"] = HeightPoseActionCfg(
+            entity_name=joint_pos_action.entity_name, actuator_names=joint_pos_action.actuator_names,
+            scale=_ACTION_SCALE, use_default_offset=True, command_name="twist",
+            pose_heights=tuple(float(h) for h in hs),
+            poses=tuple(stance_from_feet(robot_xml, stance_by_height[h], float(h)) for h in hs))
 
     # ── Velocity command: moderate walking range (variants may curriculum it) ─
     twist = cfg.commands["twist"]
