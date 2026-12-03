@@ -1,7 +1,7 @@
 """The hexapod locomotion task (milestone M1 of the hexapod-sim project).
 
 Same recipe as the flat ``quadruped`` task, for six legs named
-``{left,right}_{front,mid,rear}``; see ``base_env.py`` for what differs.
+``fl ml rl fr mr rr`` (``{left,right}_{front,mid,rear}`` before 4 Dec 2026); see ``base_env.py`` for what differs.
 Re-exports are lazy, as in ``quadruped/__init__.py``.
 """
 

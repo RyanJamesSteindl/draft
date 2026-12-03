@@ -37,8 +37,8 @@ from draft.tasks.hexapod.legs import LEGS
 if TYPE_CHECKING:
     from mjlab.envs import ManagerBasedRlEnv
 
-TRIPOD_A = ("left_front", "right_mid", "left_rear")
-TRIPOD_B = ("right_front", "left_mid", "right_rear")
+TRIPOD_A = ("fl", "mr", "rl")
+TRIPOD_B = ("fr", "ml", "rr")
 #: 1 where a foot (in LEGS order) belongs to tripod A.
 _IN_A = torch.tensor([leg in TRIPOD_A for leg in LEGS])
 

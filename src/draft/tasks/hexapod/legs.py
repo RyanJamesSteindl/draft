@@ -2,9 +2,11 @@
 
 The quadruped task hard-codes four legs ``fl/fr/rl/rr`` (``quadruped/base_env.py``,
 ``quadruped/quadruped_entity.py``, ``quadruped/speed_limits.py``). These are the
-same measurements made on a hexapod's legs, named ``{left,right}_{front,mid,rear}``
-so Draft's ``left_``/``right_`` mirror builds the right side. Each function
-mirrors the quadruped one named in its docstring; only the leg names differ.
+same measurements made on a hexapod's legs, named in the quadruped's style
+(``fl ml rl fr mr rr``: position, then side; hexapod-sim docs/naming.md, 4 Dec 2026;
+``{left,right}_{front,mid,rear}`` before). The H2 trees name each leg from the spec's
+``legs`` list, so no mirror is involved. Each function mirrors the quadruped one named
+in its docstring; only the leg names differ.
 
 Kept free of mjlab, like ``quadruped/speed_limits.py``.
 """
@@ -22,9 +24,9 @@ from draft.tasks.quadruped.speed_limits import REF_LEG_LENGTH, _resolve_robot_xm
 
 #: Order of per-foot sites and observations. NOT the order of a contact sensor's data:
 #: mjlab lists sensor primaries in model order. Use gait.contact_by_leg for contact data.
-LEGS = ("left_front", "right_front", "left_mid", "right_mid", "left_rear", "right_rear")
+LEGS = ("fl", "fr", "ml", "mr", "rl", "rr")
 #: The leg whose dimensions stand for all six (they are identical by construction).
-REF_LEG = "left_front"
+REF_LEG = "fl"
 
 FOOT_GEOMS = tuple(f"{leg}_lower_leg_link_sphere" for leg in LEGS)
 FOOT_SITES = tuple(f"{leg}_foot" for leg in LEGS)
