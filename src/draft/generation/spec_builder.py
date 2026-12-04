@@ -432,6 +432,28 @@ class SpecEmitter:
         j.armature = mp['armature']
         self._motor_joints.append((jname, mp))
         self._friction_solver(j)
+        self._backlash(body, jname, jspec)
+
+    def _backlash(self, body, jname: str, jspec: dict) -> None:
+        """Opt-in gearbox backlash (``backlash_arcmin`` > 0, full width): MuJoCo's two-hinge recipe.
+
+        A second hinge ``<joint>_gap`` on the same axis, after the driven one: the motor (and its
+        armature, friction and actuator) turns the driven hinge; the link follows through the gap,
+        free within ±width/2 and stopped by a stiff limit (``backlash_solref``, default two physics
+        steps, standing in for tooth stiffness). The link angle is driven + gap, which an output
+        encoder reads; a motor encoder reads the driven hinge alone. No actuator, armature or friction
+        on the gap joint. Unset or 0 keeps the model unchanged.
+        """
+        width = float(self._params.get('backlash_arcmin', 0.0) or 0.0)
+        if width <= 0.0:
+            return
+        half = math.radians(width / 60.0) / 2.0
+        g = body.add_joint(name=f'{jname}_gap', type=mujoco.mjtJoint.mjJNT_HINGE,
+                           axis=_size3(avec(str(jspec['axis']))))
+        g.limited = mujoco.mjtLimited.mjLIMITED_TRUE
+        g.range = [-half, half]
+        g.solref_limit = [float(v) for v in str(self._params.get('backlash_solref', '0.004 1')).split()]
+        g.solimp_limit = [0.99, 0.999, 0.001, 0.5, 2.0]
 
     def _friction_solver(self, j) -> None:
         """Opt-in solver settings for joint dry friction (``joint_friction_solref`` / ``_solimp``).

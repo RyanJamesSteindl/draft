@@ -216,6 +216,8 @@ def _actuator_cfgs_from_xml(
             name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, i)
             if not name:
                 continue
+            if name.endswith('_gap') and not model.jnt_actfrclimited[i]:
+                continue      # backlash gap hinge: driven through its motor joint, no actuator
             joints.append((name, float(model.jnt_actfrcrange[i, 1])))
 
     have_dc = bool(joints) and all(n in vel_limits and e > 0.0 for n, e in joints)

@@ -481,4 +481,51 @@ def make_base_env_cfg(
     else:
         cfg.episode_length_s = ctx.episode_length_s
 
+    _motor_joints_only(cfg, robot_xml)
     return cfg, ctx
+
+
+# A backlash design (generator ``backlash_arcmin``) carries an unactuated ``<joint>_gap`` hinge per
+# motor joint. Matches every joint but those.
+MOTOR_JOINTS = r"(?!.*_gap$).*"
+
+
+def _motor_joints_only(cfg: ManagerBasedRlEnvCfg, robot_xml) -> None:
+    """Point every joint-wise term at the motor joints when the robot has backlash gap joints.
+
+    mjlab's terms default to all of the robot's joints (``joint_names`` unset or ``(".*",)``, or an
+    ``asset_cfg`` left at the function's default), which would put the gap hinges into the
+    observations, rewards, resets and terminations. No gap joints: nothing changes.
+    """
+    import inspect
+
+    import mujoco
+    from draft.tasks.quadruped.speed_limits import _resolve_robot_xml
+    m = mujoco.MjModel.from_xml_path(str(_resolve_robot_xml(Path(robot_xml))))
+    names = [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, i) or "" for i in range(m.njnt)]
+    if not any(n.endswith("_gap") for n in names):
+        return
+
+    def fix(term) -> None:
+        params = term.params if term.params is not None else {}
+        a = params.get("asset_cfg")
+        if a is None:
+            try:
+                d = inspect.signature(term.func).parameters.get("asset_cfg")
+            except (TypeError, ValueError):
+                d = None
+            if d is None or not isinstance(d.default, SceneEntityCfg):
+                return
+            a = d.default
+        if a.name != "robot" or a.joint_names not in (None, ".*", (".*",)):
+            return
+        params["asset_cfg"] = replace(a, joint_names=(MOTOR_JOINTS,))
+        term.params = params
+
+    for group in cfg.observations.values():
+        for term in group.terms.values():
+            fix(term)
+    for terms in (cfg.rewards, cfg.events, cfg.terminations, cfg.curriculum or {}):
+        for term in terms.values():
+            if term is not None:
+                fix(term)
