@@ -622,12 +622,18 @@ class RobotGenerator:
         # 3b. Opt-in: the measured trunk includes battery, compute and wiring. A
         #     design that models some of them as explicit masses (massed `geom`
         #     nodes) states how much of the measured trunk they replace in
-        #     `trunk_internal_mass_kg`; the trunk keeps only the rest, so nothing
+        #     `trunk_internal_mass_kg`, or as a share of the measured trunk in
+        #     `trunk_internal_fraction`; the trunk keeps only the rest, so nothing
         #     is charged twice. Absent or 0: unchanged.
         internal = float(params.get('trunk_internal_mass_kg', 0.0) or 0.0)
-        if internal and mesh_volume:
+        fraction = float(params.get('trunk_internal_fraction', 0.0) or 0.0)
+        if internal and fraction:
+            raise FeasibilityViolation(
+                "state trunk_internal_mass_kg or trunk_internal_fraction, not both")
+        if (internal or fraction) and mesh_volume:
             rho = float(params['torso_rho'])
             measured_kg = rho * mesh_volume
+            internal = internal or fraction * measured_kg
             if not 0.0 < internal < measured_kg:
                 raise FeasibilityViolation(
                     f"trunk_internal_mass_kg = {internal:.3f} kg must be between 0 and the "

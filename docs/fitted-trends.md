@@ -76,7 +76,7 @@ declared, because its name says the body exists.
   that measurement.
 - **Explicit internals (opt-in).** A design that models some of the trunk's contents as
   massed `geom` nodes (a battery, compute, a payload) states how much of the measured trunk
-  they replace in `trunk_internal_mass_kg`; the trunk density drops so the trunk keeps only the
+  they replace in `trunk_internal_mass_kg` (or as a share of it, `trunk_internal_fraction`); the trunk density drops so the trunk keeps only the
   rest (reported under `torso_rho.internal_masses`). Absent or 0: unchanged. A payload is not
   part of the measured trunk, so it is added on top and not counted here.
 - **Actuator insets.** `shoulder_motor_inset` (humanoid) and `hip_roll_inset`
