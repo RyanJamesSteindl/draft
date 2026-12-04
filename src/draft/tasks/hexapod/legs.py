@@ -68,12 +68,14 @@ def measure_foot_sphere_radius(xml_path: Path | str) -> float:
 def measure_max_body_speed(xml_path: Path | str) -> float:
     """Knee no-load speed x shank x 0.25 (as ``quadruped_entity``'s).
 
-    Reads ``parameters_from_gui.yaml`` beside the XML, which
-    ``scripts/generate_design.py`` writes; else ``1.35 * sqrt(s)``.
+    Reads ``parameters_resolved.yaml`` beside the XML (expressions evaluated; written by the
+    generator), else ``parameters_from_gui.yaml`` (literal values only), else ``1.35 * sqrt(s)``.
     """
     import yaml
     xml_path = _resolve_robot_xml(Path(xml_path))
-    params_yaml = xml_path.parent / "parameters_from_gui.yaml"
+    params_yaml = xml_path.parent / "parameters_resolved.yaml"
+    if not params_yaml.exists():
+        params_yaml = xml_path.parent / "parameters_from_gui.yaml"
     if not params_yaml.exists():
         return 1.35 * math.sqrt(measure_leg_length(xml_path) / REF_LEG_LENGTH)
     params = yaml.safe_load(params_yaml.read_text())
