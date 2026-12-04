@@ -74,6 +74,11 @@ declared, because its name says the body exists.
 - **Trunk.** `torso_rho` is the population's measured trunk density, applied so
   the body weighs `ρ × V_box`. Battery, compute and wiring are already inside
   that measurement.
+- **Explicit internals (opt-in).** A design that models some of the trunk's contents as
+  massed `geom` nodes (a battery, compute, a payload) states how much of the measured trunk
+  they replace in `trunk_internal_mass_kg`; the trunk density drops so the trunk keeps only the
+  rest (reported under `torso_rho.internal_masses`). Absent or 0: unchanged. A payload is not
+  part of the measured trunk, so it is added on top and not counted here.
 - **Actuator insets.** `shoulder_motor_inset` (humanoid) and `hip_roll_inset`
   (quadruped) set how far a limb's first actuator sits inside the trunk.
 - **Decorative geoms** (`decorative: true`) are weightless and non-colliding.

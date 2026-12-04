@@ -619,6 +619,30 @@ class RobotGenerator:
                 density_report['derived']['torso_rho']['volume_convention'] = trunk_shape
                 expanded = self._build_tree(params)
 
+        # 3b. Opt-in: the measured trunk includes battery, compute and wiring. A
+        #     design that models some of them as explicit masses (massed `geom`
+        #     nodes) states how much of the measured trunk they replace in
+        #     `trunk_internal_mass_kg`; the trunk keeps only the rest, so nothing
+        #     is charged twice. Absent or 0: unchanged.
+        internal = float(params.get('trunk_internal_mass_kg', 0.0) or 0.0)
+        if internal and mesh_volume:
+            rho = float(params['torso_rho'])
+            measured_kg = rho * mesh_volume
+            if not 0.0 < internal < measured_kg:
+                raise FeasibilityViolation(
+                    f"trunk_internal_mass_kg = {internal:.3f} kg must be between 0 and the "
+                    f"measured trunk mass {measured_kg:.3f} kg")
+            params['torso_rho'] = (measured_kg - internal) / mesh_volume
+            density_report.setdefault('derived', {}).setdefault('torso_rho', {})['internal_masses'] = {
+                'measured_trunk_kg': round(measured_kg, 4),
+                'internal_mass_kg': round(internal, 4),
+                'structure_kg': round(measured_kg - internal, 4),
+                'applied_rho_kg_m3': round(params['torso_rho'], 2),
+                'why': 'trunk_internal_mass_kg of the measured trunk (battery, compute, '
+                       'wiring) is modelled as explicit masses by the design',
+            }
+            expanded = self._build_tree(params)
+
         # 4. Root mesh: re-save at the trend-derived density so its inertial
         #    properties YAML agrees with the MJCF.
         mesh_stl = None
