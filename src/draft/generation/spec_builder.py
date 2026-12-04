@@ -345,6 +345,7 @@ class SpecEmitter:
             j.armature = mp['armature']
             j.damping = _perdof(mp['damping'])
             j.frictionloss = mp['friction']
+            self._friction_solver(j)
             j.actfrclimited = mujoco.mjtLimited.mjLIMITED_TRUE
             j.actfrcrange = [-mp['effort'], mp['effort']]
             self._motor_joints.append((f'{prefix}{jname}', mp))
@@ -430,6 +431,23 @@ class SpecEmitter:
         j.frictionloss = mp['friction']
         j.armature = mp['armature']
         self._motor_joints.append((jname, mp))
+        self._friction_solver(j)
+
+    def _friction_solver(self, j) -> None:
+        """Opt-in solver settings for joint dry friction (``joint_friction_solref`` / ``_solimp``).
+
+        MuJoCo's default friction constraint (solref 0.02) is soft: on a light link it acts as a
+        steep viscous ramp, so the joint creeps below its frictionloss and breaks away early
+        (hexapod-sim M5b one-joint bench: 0.35 of 1.66 N m at 2 ms). A time constant of about two
+        physics steps with impedance near 1 holds. Unset keeps MuJoCo's defaults (unchanged models).
+        """
+        sr = self._params.get('joint_friction_solref')
+        si = self._params.get('joint_friction_solimp')
+        if sr:
+            j.solref_friction = [float(v) for v in str(sr).split()]
+        if si:
+            vals = [float(v) for v in str(si).split()]
+            j.solimp_friction = vals + [0.9, 0.95, 0.001, 0.5, 2.0][len(vals):]   # MuJoCo's defaults fill the rest
 
     # ── Geom helpers ───────────────────────────────────────────────────────────
 
