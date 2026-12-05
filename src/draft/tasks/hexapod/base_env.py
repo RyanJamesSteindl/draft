@@ -133,6 +133,7 @@ def make_base_env_cfg(
     stance_by_height: dict[str, dict[str, list[float]]] | None = None,
     gait_shaping_from: int = 0,
     physics_dt: float | None = None,
+    device: dict | None = None,
 ) -> tuple[ManagerBasedRlEnvCfg, BaseCtx]:
     """Shared gentle-terrain natural-gait env cfg + a context object.
 
@@ -203,7 +204,11 @@ def make_base_env_cfg(
         joint_pos, spawn = stance_from_feet(robot_xml, stance_feet, stance_height), stance_height
     cfg.scene.entities = {"robot": make_hexapod_entity_cfg(
         robot_xml, init_height=spawn,
-        geom_group=None if terrain_scan_fix == "none" else 1, joint_pos=joint_pos)}
+        geom_group=None if terrain_scan_fix == "none" else 1, joint_pos=joint_pos, device=device)}
+    if device is not None and (device.get("stiction_ratio", 1.0) > 1.0 or device.get("load_k", 0.0) > 0.0):
+        # the device's friction budget rewrites dof_frictionloss per world every physics step
+        from draft.tasks.device_actuator import device_friction_fields
+        cfg.events["device_friction_fields"] = EventTermCfg(mode="startup", func=device_friction_fields)
 
     # ── Terrain: generator under the gentle ceiling, fixed level band ─────────
     assert cfg.scene.terrain is not None

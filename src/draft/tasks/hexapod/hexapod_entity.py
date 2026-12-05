@@ -20,17 +20,39 @@ from draft.tasks.quadruped.quadruped_entity import (
 from draft.tasks.quadruped.speed_limits import _resolve_robot_xml
 
 
+def device_actuator_cfgs(xml_path: Path, device: dict) -> tuple:
+    """The task's DcMotor groups (same kp, kd, effort, no-load speed) as device actuators (hexapod-sim
+    M5b′ A3, draft/src/draft/tasks/device_actuator.py). ``device``: DeviceActuatorCfg fields (motor
+    constant, resistance, vmax, t_elec, enc_bits, friction budget) plus delay_min_lag/delay_max_lag
+    (bus latency in physics steps)."""
+    from dataclasses import fields as dc_fields
+
+    from draft.tasks.device_actuator import DeviceActuatorCfg
+    out = []
+    allowed = {f.name for f in dc_fields(DeviceActuatorCfg)}
+    unknown = set(device) - allowed
+    if unknown:
+        raise ValueError(f"unknown device fields: {sorted(unknown)}")
+    for g in _actuator_cfgs_from_xml(xml_path):
+        base = {f.name: getattr(g, f.name) for f in dc_fields(g) if f.name in allowed}
+        out.append(DeviceActuatorCfg(**{**base, **device}))
+    return tuple(out)
+
+
 def make_hexapod_entity_cfg(xml_path: Path | str, init_height: float,
                             geom_group: int | None = None,
-                            joint_pos: dict[str, float] | None = None) -> EntityCfg:
+                            joint_pos: dict[str, float] | None = None,
+                            device: dict | None = None) -> EntityCfg:
     """As ``make_quadruped_entity_cfg``, for six legs. ``joint_pos`` overrides the nominal
-    crouch (the default pose: the reset pose and the actions' zero)."""
+    crouch (the default pose: the reset pose and the actions' zero). ``device``: drive the joints
+    with the actuator device model instead of the DcMotor groups (None: unchanged)."""
     xml_path = _resolve_robot_xml(Path(xml_path))
     captured = xml_path
     return EntityCfg(
         spec_fn=lambda: _build_robot_spec(captured, geom_group),
         articulation=EntityArticulationInfoCfg(
-            actuators=_actuator_cfgs_from_xml(xml_path),
+            actuators=(device_actuator_cfgs(xml_path, device) if device is not None
+                       else _actuator_cfgs_from_xml(xml_path)),
             soft_joint_pos_limit_factor=0.9,
         ),
         init_state=EntityCfg.InitialStateCfg(
