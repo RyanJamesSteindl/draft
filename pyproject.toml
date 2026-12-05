@@ -59,6 +59,14 @@ rl = [
     "torch==2.12.0",
     "wandb==0.27.0",
 ]
+# The next stack (hexapod-sim M5b′, 5 Dec 2026): mjlab main on MuJoCo / MuJoCo Warp 4.0.1, for the
+# actuator device model (dcmotor inputs, multi-input delays). Python >= 3.11. Pinned to a commit until
+# mjlab releases on MuJoCo 4.x (mujocolab/mjlab#1387). mjlab brings rsl-rl-lib 5.5.2; the hexapod
+# task's policies trained under 5.2.0 load and replay the same under it.
+rl-next = [
+    "mjlab @ git+https://github.com/mujocolab/mjlab@a982b2105607524dd5f3567e12ae6cbc325113de",
+    "wandb==0.27.0",
+]
 # Refitting the trends from the raw catalogues under datasets/.
 datasets = ["matplotlib>=3.7", "robot_descriptions", "pin>=2.7"]
 dev = ["pytest>=7.0"]

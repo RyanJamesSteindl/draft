@@ -188,16 +188,26 @@ class HeightVelocityCommand(UniformVelocityCommand):
         self._held[env_ids] = float("nan")
         return extras
 
-    def compute(self, dt: float) -> None:
-        super().compute(dt)
+    def compute(self, dt, env_ids: torch.Tensor | None = None) -> None:
+        """mjlab main (MuJoCo 4.x) calls compute(dt, env_ids): env_ids on the reset path, and dt
+        may be a per-env tensor on the auto-reset path; mjlab 1.4 calls compute(dt). Both work."""
+        if env_ids is None:
+            super().compute(dt)
+        else:
+            super().compute(dt, env_ids)
         c = self.cfg
         h = self.height_command
         v = torch.norm(self.vel_command_b[:, :2], dim=-1)
         f_top = _interp(h, self._h, self._rate)
         f = c.duty * v / (c.stroke_share * _interp(h, self._h, self._stroke))
+        rate = torch.minimum(f.clamp(min=c.min_step_rate), f_top.clamp(min=c.min_step_rate))
         # In place, so the buffers stay ordinary tensors under inference_mode (replay).
-        self.step_rate.copy_(torch.minimum(f.clamp(min=c.min_step_rate), f_top.clamp(min=c.min_step_rate)))
-        self.phase.add_(self.step_rate * dt).remainder_(1.0)
+        if env_ids is None:
+            self.step_rate.copy_(rate)
+            self.phase.add_(self.step_rate * dt).remainder_(1.0)
+        else:
+            self.step_rate[env_ids] = rate[env_ids]
+            self.phase[env_ids] = (self.phase[env_ids] + self.step_rate[env_ids] * dt).remainder(1.0)
 
 
 def speed_stages(env: "ManagerBasedRlEnv", env_ids: torch.Tensor, command_name: str,
