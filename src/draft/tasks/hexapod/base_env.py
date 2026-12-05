@@ -187,6 +187,8 @@ def make_base_env_cfg(
     s, s_sqrt = ctx.s, ctx.s_sqrt
 
     cfg = make_velocity_env_cfg()
+    if device is None and physics_dt is None:
+        device, physics_dt = _plant_model(robot_xml)
     if physics_dt is not None:
         # hexapod-sim M5b′ (actuator device model): a finer physics step with the same policy step
         # (the template's timestep x decimation, 20 ms). None keeps the template (5 ms x 4).
@@ -497,6 +499,24 @@ def make_base_env_cfg(
 
     _motor_joints_only(cfg, robot_xml)
     return cfg, ctx
+
+
+def _plant_model(robot_xml) -> tuple[dict | None, float | None]:
+    """The design's actuator / simulation model, from parameters_resolved.yaml beside its XML
+    (hexapod-sim M5b′: ``actuator_model`` 1 = the actuator device model at ``device_physics_dt``, with
+    the ``device_*`` parameters). (None, None) for actuator_model 0 or no file: the task as before."""
+    import yaml
+    from draft.tasks.quadruped.speed_limits import _resolve_robot_xml
+    f = _resolve_robot_xml(Path(robot_xml)).parent / "parameters_resolved.yaml"
+    p = yaml.safe_load(f.read_text()) if f.exists() else {}
+    if int(p.get("actuator_model", 0) or 0) != 1:
+        return None, None
+    d = int(p.get("device_delay_steps", 2))
+    device = {"t_elec": float(p.get("device_t_elec", 0.0005)), "enc_bits": int(p.get("device_enc_bits", 16)),
+              "stiction_ratio": float(p.get("device_stiction_ratio", 1.0)),
+              "stribeck_w": float(p.get("device_stribeck_w", 0.05)), "load_k": float(p.get("device_load_k", 0.0)),
+              "delay_min_lag": d, "delay_max_lag": d}
+    return device, float(p.get("device_physics_dt", 0.001))
 
 
 # A backlash design (generator ``backlash_arcmin``) carries an unactuated ``<joint>_gap`` hinge per
