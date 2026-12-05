@@ -515,7 +515,10 @@ def _plant_model(robot_xml) -> tuple[dict | None, float | None]:
     device = {"t_elec": float(p.get("device_t_elec", 0.0005)), "enc_bits": int(p.get("device_enc_bits", 16)),
               "stiction_ratio": float(p.get("device_stiction_ratio", 1.0)),
               "stribeck_w": float(p.get("device_stribeck_w", 0.05)), "load_k": float(p.get("device_load_k", 0.0)),
-              "delay_min_lag": d, "delay_max_lag": d}
+              "delay_min_lag": d, "delay_max_lag": d,
+              # sensing and the bus frame (hexapod-sim M5b′ A4)
+              "out_enc_bits": int(p.get("device_out_enc_bits", 12)), "tau_noise": float(p.get("device_tau_noise", 0.02)),
+              "kt_err": float(p.get("device_kt_err", 0.10)), "frame_delay": int(p.get("device_frame_delay", 0))}
     return device, float(p.get("device_physics_dt", 0.001))
 
 
