@@ -132,6 +132,7 @@ def make_base_env_cfg(
     stance_height: float | None = None,
     stance_by_height: dict[str, dict[str, list[float]]] | None = None,
     gait_shaping_from: int = 0,
+    physics_dt: float | None = None,
 ) -> tuple[ManagerBasedRlEnvCfg, BaseCtx]:
     """Shared gentle-terrain natural-gait env cfg + a context object.
 
@@ -185,6 +186,14 @@ def make_base_env_cfg(
     s, s_sqrt = ctx.s, ctx.s_sqrt
 
     cfg = make_velocity_env_cfg()
+    if physics_dt is not None:
+        # hexapod-sim M5b′ (actuator device model): a finer physics step with the same policy step
+        # (the template's timestep x decimation, 20 ms). None keeps the template (5 ms x 4).
+        step = cfg.sim.mujoco.timestep * cfg.decimation
+        dec = int(round(step / physics_dt))
+        if abs(dec * physics_dt - step) > 1e-9:
+            raise ValueError(f"physics_dt {physics_dt} does not divide the policy step {step}")
+        cfg.sim.mujoco.timestep, cfg.decimation = float(physics_dt), dec
     # init_height and the nominal stance also come from the task geometry.
     joint_pos, spawn = None, ctx.init_height
     if stance_feet is not None:
