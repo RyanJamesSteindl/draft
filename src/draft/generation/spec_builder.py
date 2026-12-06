@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 
 import mujoco
+import numpy as np
 
 from .tree_ops import (LINK_MOTOR_PENETRATION_M, avec, axis_center,
                        drawn_radius, euler_for_axis, link_span, proximal_inset,
@@ -471,6 +472,56 @@ class SpecEmitter:
             vals = [float(v) for v in str(si).split()]
             j.solimp_friction = vals + [0.9, 0.95, 0.001, 0.5, 2.0][len(vals):]   # MuJoCo's defaults fill the rest
 
+    def _joint_stops(self, model, data) -> bool:
+        """Opt-in physical joint stops (``joint_stops`` = 1; hexapod-sim docs/joint-limits.md, 6 Dec 2026).
+
+        MuJoCo's default limit is mass-normalised (solref 0.02 s): its stiffness at the joint scales with
+        the joint's inertia, so a light link driven hard pushes deep into it. Here each motor joint gets
+        a stop with an absolute stiffness: a urethane pad from the pad face (the joint's ``range`` moved
+        inward by ``joint_stop_pad`` rad) stiffening to the metal stop at the stated range.
+
+        MuJoCo's soft constraint gives a1 = (1 - d) a0 - d (k r + b v) (a0: the unconstrained
+        acceleration). In an impact (a0 ~ 0) the stop acts as a spring I_eff d s and damper I_eff d b; a
+        steady push sees I_eff s d / (1 - d), stiffer (checked on a test pendulum and the stop bench). The
+        stop is set for impacts: the impedance rises over the pad's travel (solimp width) from
+        d0 = d_w k_pad / k_metal to d_w (``joint_stop_dw``), so the impact stiffness runs from k_pad at the
+        pad face to k_metal at the metal, with s = k_pad / (I_eff d0) (direct solref) and
+        b = 2 zeta sqrt(s / d0) (zeta: the pad's damping ratio). A steady push then reads ~k_pad / (1 - d0)
+        at the face and nearly rigid at the metal. I_eff: the joint's diagonal of the mass matrix at the
+        neutral pose. Returns True when it changed the spec (the caller recompiles).
+        """
+        p = self._params or {}
+        if int(p.get('joint_stops', 0) or 0) != 1:
+            return False
+        pad = float(p.get('joint_stop_pad', 0.05))
+        k_pad = float(p.get('joint_stop_pad_k', 1000.0))
+        k_metal = float(p.get('joint_stop_metal_k', 8000.0))
+        zeta = float(p.get('joint_stop_zeta', 0.3))
+        d_w = float(p.get('joint_stop_dw', 0.99))
+        d0 = d_w * k_pad / k_metal
+        if not (0.0 < d0 <= d_w < 0.9999):
+            raise ValueError(f'joint stops: impedance {d0} -> {d_w} out of range (k_pad above k_metal?)')
+        M = np.zeros((model.nv, model.nv))
+        try:
+            mujoco.mj_fullM(model, M, data.qM)             # MuJoCo 3.x
+        except (AttributeError, TypeError):
+            mujoco.mj_fullM(model, data, M)                 # MuJoCo 4.x
+        self.stop_report = {}
+        for jname, _ in self._motor_joints:
+            jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+            dof = int(model.jnt_dofadr[jid])
+            I_eff = float(M[dof, dof])
+            s = k_pad / (I_eff * d0)
+            b = 2.0 * zeta * math.sqrt(s / d0)
+            j = self.spec.joint(jname)
+            lo, hi = (float(v) for v in model.jnt_range[jid])
+            j.range = [lo + pad, hi - pad]
+            j.solref_limit = [-s, -b]
+            j.solimp_limit = [d0, d_w, pad, 0.5, 2.0]
+            self.stop_report[jname] = {'I_eff': I_eff, 'pad_face': [lo + pad, hi - pad], 'metal': [lo, hi],
+                                       'solref': [-s, -b], 'solimp': [d0, d_w, pad]}
+        return True
+
     # ── Geom helpers ───────────────────────────────────────────────────────────
 
     def _add_geom(self, body, name: str, gtype: str, size, role: str,
@@ -903,6 +954,11 @@ class SpecEmitter:
         model = self._model
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
+        if self._joint_stops(model, data):                 # stop stiffness needs the compiled inertia
+            self._model = self.spec.compile()
+            model = self._model
+            data = mujoco.MjData(model)
+            mujoco.mj_forward(model, data)
         # Kept for `packing.structure_overlap`.
         self._model_data = data
 
