@@ -20,7 +20,13 @@ identify it and the two can be parity-checked (hexapod-sim scripts/actlab):
                             tau_f = tau_c [1 + (s - 1) exp(-(qd / w_s)^2)] + k_l |tau|
                             tau_c: the joint's frictionloss in the generated model
   bus frame (``frame``):    q (output encoder), qd (velocity estimate), tau (measured), each (n, j),
-                            ``frame_delay`` periods late on top of the one period it is always old
+                            ``frame_delay`` periods late on top of the one period it is always old;
+                            with the soft limit also ``flags`` (device_law LIM_* bits)
+  joint limits (``soft_limit``, hexapod-sim docs/joint-limits.md): braking curve everywhere, torque
+                            towards the stop ramped to 0 over ``limit_band`` before the wall (the model's
+                            joint range), pull-back past it; on the drive's own encoder and velocity
+                            estimate. Inertia per joint from the model's mass matrix at the neutral pose;
+                            braking torque = the torque limit; wall bandwidth 1/20 of the drive rate
 
 The friction write needs ``dof_frictionloss`` expanded per world: add ``device_friction_fields`` as a
 startup event (it does nothing but request the field). Unused unless a task selects it.
@@ -37,7 +43,7 @@ from mjlab.actuator.actuator import ActuatorCmd
 from mjlab.actuator.dc_actuator import DcMotorActuator, DcMotorActuatorCfg
 from mjlab.managers.event_manager import requires_model_fields
 
-from draft.tasks.device_law import device_torque, encoder, frame_velocity, measured_torque
+from draft.tasks.device_law import device_torque, encoder, frame_velocity, measured_torque, soft_limit
 
 
 @dataclass(kw_only=True)
@@ -57,6 +63,9 @@ class DeviceActuatorCfg(DcMotorActuatorCfg):
     kt_err: float = 0.0            # torque-constant error, uniform +-, drawn once per robot and joint
     frame_delay: int = 0           # extra bus latency on the frame, drive periods
     oracle_velocity: bool = False  # debug switch: the drive's kd on the true joint velocity
+    soft_limit: bool = False       # joint-limit handling in the drive (docs/joint-limits.md)
+    limit_band: float = 0.05       # rad: the ramp band before the wall
+    stop_pad: float = 0.0          # rad: urethane travel past the wall to the metal (for the HARD flag)
     seed: int = 7
 
     def build(self, entity, target_ids, target_names) -> "DeviceActuator":
@@ -98,6 +107,18 @@ class DeviceActuator(DcMotorActuator[CfgT], Generic[CfgT]):
         self._tau_c = torch.tensor(mj_model.dof_frictionloss[dofs], dtype=torch.float, device=device)
         self._model = model
         self._budget = c.stiction_ratio > 1.0 or c.load_k > 0.0
+        if c.soft_limit:
+            import numpy as np
+            md = mujoco.MjData(mj_model)
+            mujoco.mj_forward(mj_model, md)
+            M = np.zeros((mj_model.nv, mj_model.nv))
+            mujoco.mj_fullM(mj_model, md, M)
+            jids = [int(np.flatnonzero(mj_model.jnt_dofadr == d)[0]) for d in dofs]
+            f = lambda x: torch.tensor(np.asarray(x), dtype=torch.float, device=device)  # noqa: E731
+            self._lim_lo, self._lim_hi = f(mj_model.jnt_range[jids, 0]), f(mj_model.jnt_range[jids, 1])
+            self._lim_I = f(M[dofs, dofs])
+            w_wall = 2 * np.pi / (20 * self._dt)
+            self._lim_k, self._lim_c = self._lim_I * w_wall ** 2, 2 * self._lim_I * w_wall
 
     def compute(self, cmd: ActuatorCmd) -> torch.Tensor:
         c = self.cfg
@@ -120,6 +141,10 @@ class DeviceActuator(DcMotorActuator[CfgT], Generic[CfgT]):
         qd_pd = cmd.vel if c.oracle_velocity else qd_est
         tau_cmd = (self.stiffness * (cmd.position_target - qm) + self.damping * (cmd.velocity_target - qd_pd)
                    + cmd.effort_target)
+        if c.soft_limit:
+            tau_cmd, flags = soft_limit(tau_cmd, qm, qd_est, self._lim_lo, self._lim_hi, c.limit_band, self._lim_I,
+                                        self.force_limit, self._dt, self._lim_k, self._lim_c, c.stop_pad)
+            frame["flags"] = flags
         tau = device_torque(tau_cmd, cmd.vel, self._tau, c.motor_const, c.resistance, c.vmax,
                             self.force_limit, self._alpha)
         if reset:

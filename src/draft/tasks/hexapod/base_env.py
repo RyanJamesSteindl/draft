@@ -518,7 +518,11 @@ def _plant_model(robot_xml) -> tuple[dict | None, float | None]:
               "delay_min_lag": d, "delay_max_lag": d,
               # sensing and the bus frame (hexapod-sim M5b′ A4)
               "out_enc_bits": int(p.get("device_out_enc_bits", 12)), "tau_noise": float(p.get("device_tau_noise", 0.02)),
-              "kt_err": float(p.get("device_kt_err", 0.10)), "frame_delay": int(p.get("device_frame_delay", 0))}
+              "kt_err": float(p.get("device_kt_err", 0.10)), "frame_delay": int(p.get("device_frame_delay", 0)),
+              # joint-limit handling in the drive (hexapod-sim docs/joint-limits.md)
+              "soft_limit": bool(int(p.get("device_soft_limit", 0) or 0)),
+              "limit_band": float(p.get("device_limit_band", 0.05)),
+              "stop_pad": float(p.get("joint_stop_pad", 0.0)) if int(p.get("joint_stops", 0) or 0) else 0.0}
     return device, float(p.get("device_physics_dt", 0.001))
 
 
