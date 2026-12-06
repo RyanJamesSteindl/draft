@@ -55,14 +55,15 @@ def measured_torque(tau_applied, kt, noise):
 LIM_BAND, LIM_SPEED_CAP, LIM_WALL, LIM_HARD = 1, 2, 4, 8
 
 
-def soft_limit(tau_cmd, q, qd, lo, hi, band, inertia, tau_b, td, k_wall, c_wall, pad):
+def soft_limit(tau_cmd, q, qd, lo, hi, band, inertia, tau_b, td, k_wall, c_wall, pad, brake_share=0.7):
     """Shape the drive's torque command near its joint stops, from the drive's own encoder ``q`` and
     velocity estimate ``qd``. ``lo``/``hi``: the walls (the stop faces: the urethane face with physical
     stops). Per side, towards the stop:
 
       braking curve   everywhere: the fastest approach the drive can still stop from at gap g,
-                      w_max = -a + sqrt(a^2 + 2 tau_b g / I), a = tau_b td / I; faster than that, the
-                      command is pulled to brake (speed loop with time constant 5 td)
+                      w_max = -a + sqrt(a^2 + 2 tb g / I), a = tb td / I, sized on tb = brake_share x
+                      tau_b so the loop has margin; faster than that, the command is pulled to brake
+                      (speed loop with time constant 2 td, saturating at the torque limit)
       ramp            within ``band`` of the wall, torque towards the stop is capped at tau_b g / band
                       (0 at the wall: the drive adds no energy there); torque away is untouched
       wall            past the wall only an outside push can have put the joint: the drive pulls back,
@@ -79,14 +80,15 @@ def soft_limit(tau_cmd, q, qd, lo, hi, band, inertia, tau_b, td, k_wall, c_wall,
         import numpy as lib
     tau = tau_cmd
     flags = lib.zeros_like(tau_cmd).long() if lib.__name__ == "torch" else lib.zeros(tau_cmd.shape, dtype=int)
-    a = tau_b * td / inertia
+    tb = brake_share * tau_b
+    a = tb * td / inertia
     for sgn, wall in ((1.0, hi), (-1.0, lo)):
         g = sgn * (wall - q)                                   # gap to the wall, + inside
         v = sgn * qd                                           # speed towards the stop
         t = sgn * tau                                          # torque towards the stop
-        w_max = -a + lib.sqrt(a * a + 2.0 * tau_b * lib.clip(g, 0.0, None) / inertia)
+        w_max = -a + lib.sqrt(a * a + 2.0 * tb * lib.clip(g, 0.0, None) / inertia)
         over = v > w_max
-        t = lib.where(over, lib.minimum(t, -(inertia / (5.0 * td)) * (v - w_max)), t)
+        t = lib.where(over, lib.minimum(t, -(inertia / (2.0 * td)) * (v - w_max)), t)
         in_band = g < band
         t = lib.where(in_band, lib.minimum(t, tau_b * lib.clip(g / band, 0.0, None)), t)
         past = g < 0.0
