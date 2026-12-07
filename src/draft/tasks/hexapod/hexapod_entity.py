@@ -29,13 +29,24 @@ def device_actuator_cfgs(xml_path: Path, device: dict) -> tuple:
 
     from draft.tasks.device_actuator import DeviceActuatorCfg
     out = []
+    device = dict(device)
+    # hexapod-sim M5d (7 Dec 2026): per motor class K and R, matched to a group by its peak torque and
+    # no-load speed (the groups merge joints with identical parameters); unmatched groups keep the
+    # shared values. [{"effort", "velocity", "motor_const", "resistance"}, ...]
+    classes = device.pop("motor_classes", None) or []
     allowed = {f.name for f in dc_fields(DeviceActuatorCfg)}
     unknown = set(device) - allowed
     if unknown:
         raise ValueError(f"unknown device fields: {sorted(unknown)}")
     for g in _actuator_cfgs_from_xml(xml_path):
         base = {f.name: getattr(g, f.name) for f in dc_fields(g) if f.name in allowed}
-        out.append(DeviceActuatorCfg(**{**base, **device}))
+        own = {}
+        for c in classes:
+            if (abs(float(g.effort_limit) - c["effort"]) < 1e-3 * c["effort"]
+                    and abs(float(g.velocity_limit) - c["velocity"]) < 1e-3 * c["velocity"]):
+                own = {"motor_const": float(c["motor_const"]), "resistance": float(c["resistance"])}
+                break
+        out.append(DeviceActuatorCfg(**{**base, **device, **own}))
     return tuple(out)
 
 

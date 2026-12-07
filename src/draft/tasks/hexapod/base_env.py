@@ -523,6 +523,11 @@ def _plant_model(robot_xml) -> tuple[dict | None, float | None]:
               "soft_limit": bool(int(p.get("device_soft_limit", 0) or 0)),
               "limit_band": float(p.get("device_limit_band", 0.05)),
               "stop_pad": float(p.get("joint_stop_pad", 0.0)) if int(p.get("joint_stops", 0) or 0) else 0.0}
+    # per motor class torque constant and resistance (hexapod-sim M5d, 7 Dec 2026): <C>_motor_kt, <C>_motor_R
+    device["motor_classes"] = [
+        {"effort": float(p[f"{c}_motor_effort"]), "velocity": float(p[f"{c}_motor_velocity"]),
+         "motor_const": float(p[f"{c}_motor_kt"]), "resistance": float(p[f"{c}_motor_R"])}
+        for c in ("L", "M", "S") if f"{c}_motor_kt" in p and f"{c}_motor_R" in p and f"{c}_motor_effort" in p]
     return device, float(p.get("device_physics_dt", 0.001))
 
 
