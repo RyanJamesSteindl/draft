@@ -627,10 +627,27 @@ class RobotGenerator:
         #     is charged twice. Absent or 0: unchanged.
         internal = float(params.get('trunk_internal_mass_kg', 0.0) or 0.0)
         fraction = float(params.get('trunk_internal_fraction', 0.0) or 0.0)
+        structure = float(params.get('trunk_structure_kg', 0.0) or 0.0)
         if internal and fraction:
             raise FeasibilityViolation(
                 "state trunk_internal_mass_kg or trunk_internal_fraction, not both")
-        if (internal or fraction) and mesh_volume:
+        if structure and (internal or fraction):
+            raise FeasibilityViolation(
+                "state trunk_structure_kg or a trunk internal mass/fraction, not both")
+        if structure and mesh_volume:
+            # 3c. Opt-in: the design states the trunk's structure mass itself (its own
+            #     scaling rule), with battery, compute and wiring as explicit masses.
+            measured_kg = float(params['torso_rho']) * mesh_volume
+            params['torso_rho'] = structure / mesh_volume
+            density_report.setdefault('derived', {}).setdefault('torso_rho', {})['stated_structure'] = {
+                'measured_trunk_kg': round(measured_kg, 4),
+                'structure_kg': round(structure, 4),
+                'applied_rho_kg_m3': round(params['torso_rho'], 2),
+                'why': 'trunk_structure_kg is stated by the design (its own size rule); the '
+                       'population density is reported, not charged',
+            }
+            expanded = self._build_tree(params)
+        elif (internal or fraction) and mesh_volume:
             rho = float(params['torso_rho'])
             measured_kg = rho * mesh_volume
             internal = internal or fraction * measured_kg
