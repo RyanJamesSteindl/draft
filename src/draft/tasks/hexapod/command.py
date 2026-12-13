@@ -104,6 +104,18 @@ def _interp(x: torch.Tensor, xs: torch.Tensor, ys: torch.Tensor) -> torch.Tensor
     return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
 
 
+def clock_rate(v: torch.Tensor, stroke_h: torch.Tensor, top_h: torch.Tensor, duty: float, stroke_share: float,
+               min_step_rate: float, floor_threshold: float | None = None) -> torch.Tensor:
+    """The speed-tied clock's step rate (the one definition; hexapod-sim's controller reads it too): planar speed
+    ``v``, the table's stroke and step rate at the commanded height. Full strides at ``stroke_share`` of the stroke,
+    never above the table rate; the floor is ``min_step_rate``, or with ``floor_threshold`` (m/s) the rate at which
+    full strides carry that speed."""
+    stroke = stroke_share * stroke_h
+    f = duty * v / stroke
+    fmin = duty * floor_threshold / stroke if floor_threshold is not None else torch.full_like(f, min_step_rate)
+    return torch.minimum(torch.maximum(f, fmin), torch.maximum(top_h, fmin))
+
+
 @dataclass(kw_only=True)
 class HeightVelocityCommandCfg(UniformVelocityCommandCfg):
     height_range: tuple[float, float]
@@ -123,6 +135,10 @@ class HeightVelocityCommandCfg(UniformVelocityCommandCfg):
     duty: float = 0.5
     stroke_share: float = 0.75
     min_step_rate: float = 1.2
+    #: Derived floor (hexapod-sim 13 Dec 2026, off by default): when set (m/s, the gait reward's command threshold),
+    #: the floor at height h is ``duty * floor_threshold / (stroke_share * stroke(h))``, the rate at which full
+    #: strides carry the threshold speed, instead of ``min_step_rate``.
+    floor_threshold: float | None = None
 
     def build(self, env: "ManagerBasedRlEnv") -> "HeightVelocityCommand":
         return HeightVelocityCommand(self, env)
@@ -141,7 +157,8 @@ class HeightVelocityCommand(UniformVelocityCommand):
         self.height_command = torch.full((self.num_envs,), sum(cfg.height_range) / 2,
                                          device=self.device)
         self.phase = torch.zeros(self.num_envs, device=self.device)
-        self.step_rate = torch.full((self.num_envs,), cfg.min_step_rate, device=self.device)
+        self.step_rate = torch.full((self.num_envs,), cfg.min_step_rate if cfg.floor_threshold is None else 0.0,
+                                    device=self.device)
         self.metrics["error_height"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["height_gap"] = torch.zeros(self.num_envs, device=self.device)
         self._held = torch.full((self.num_envs,), float("nan"), device=self.device)
@@ -199,8 +216,8 @@ class HeightVelocityCommand(UniformVelocityCommand):
         h = self.height_command
         v = torch.norm(self.vel_command_b[:, :2], dim=-1)
         f_top = _interp(h, self._h, self._rate)
-        f = c.duty * v / (c.stroke_share * _interp(h, self._h, self._stroke))
-        rate = torch.minimum(f.clamp(min=c.min_step_rate), f_top.clamp(min=c.min_step_rate))
+        rate = clock_rate(v, _interp(h, self._h, self._stroke), f_top, c.duty, c.stroke_share, c.min_step_rate,
+                          c.floor_threshold)
         # In place, so the buffers stay ordinary tensors under inference_mode (replay).
         if env_ids is None:
             self.step_rate.copy_(rate)

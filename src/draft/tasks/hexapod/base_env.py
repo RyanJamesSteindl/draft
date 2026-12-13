@@ -132,6 +132,10 @@ def make_base_env_cfg(
     stance_height: float | None = None,
     stance_by_height: dict[str, dict[str, list[float]]] | None = None,
     gait_shaping_from: int = 0,
+    clock_duty: float | None = None,
+    clock_stroke_share: float | None = None,
+    clock_floor: float | str | None = None,
+    foot_clearance_m: float | None = None,
     physics_dt: float | None = None,
     device: dict | None = None,
 ) -> tuple[ManagerBasedRlEnvCfg, BaseCtx]:
@@ -172,6 +176,11 @@ def make_base_env_cfg(
     (pose_action.py) instead of fixed. ``stance_feet`` (None = the nominal crouch):
     per-leg foot x, y in the trunk frame for the default pose, solved at ``stance_height``, which
     also becomes the spawn height (only with a height command, where nothing else reads it).
+    Clock and swing (hexapod-sim 13 Dec 2026, all None = unchanged): ``clock_duty`` and
+    ``clock_stroke_share`` set the speed-tied clock's law (command.py; default 0.5 and 0.75);
+    ``clock_floor`` is its floor in Hz, or ``"derived"`` for the rate at which full strides carry the
+    gait reward's command threshold (default 1.2 Hz); ``foot_clearance_m`` is the foot_clearance
+    reward's target height in metres (default 0.10 x s).
     ``gait_shaping_from``: the iteration at which
     the touchdown and support costs switch on (0 = from the start), so the
     policy learns to walk before the gait is tidied.
@@ -322,7 +331,13 @@ def make_base_env_cfg(
             cap_share=speed_cap_share, speed_fraction=1.0 if play else stages[0][1],
             terrain_sensor="terrain_scan_ground" if terrain_scan_fix == "reward" else "terrain_scan",
             contact_sensor="feet_ground_contact", foot_sites=FOOT_SITES,
-            foot_radius=ctx.foot_radius)
+            foot_radius=ctx.foot_radius,
+            **({"duty": float(clock_duty)} if clock_duty is not None else {}),
+            **({"stroke_share": float(clock_stroke_share)} if clock_stroke_share is not None else {}),
+            **({"min_step_rate": float(clock_floor)} if isinstance(clock_floor, (int, float)) else {}),
+            **({"floor_threshold": 0.1 * s_sqrt, "min_step_rate": 0.0} if clock_floor == "derived" else {}))
+        if clock_floor is not None and not isinstance(clock_floor, (int, float)) and clock_floor != "derived":
+            raise ValueError(f"clock_floor: a rate in Hz or 'derived', got {clock_floor!r}")
         ctx.speed_stages = stages
     elif gait_frequency_hz == "speed":
         raise ValueError("gait_frequency_hz: speed needs height_range (the clock lives there)")
@@ -392,7 +407,7 @@ def make_base_env_cfg(
             params={"sensor_name": "feet_ground_contact", "height_sensor_name": "foot_height_scan",
                     "command_name": "twist", "foot_sites": FOOT_SITES, "foot_radius": ctx.foot_radius,
                     "window": 0.03 * s, "alpha": touchdown_alpha, "v_land": 0.4 * s_sqrt})
-    cfg.rewards["foot_clearance"].params["target_height"] = 0.10 * s
+    cfg.rewards["foot_clearance"].params["target_height"] = 0.10 * s if foot_clearance_m is None else float(foot_clearance_m)
     cfg.rewards["foot_clearance"].params["height_sensor_name"] = "foot_height_scan"
     cfg.rewards["foot_clearance"].params["asset_cfg"].site_names = FOOT_SITES
 
