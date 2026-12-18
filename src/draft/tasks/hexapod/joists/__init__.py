@@ -38,6 +38,9 @@ BAR_HEIGHT_RANGE = (0.02, 0.16)
 BAR_WIDTH_RANGE = (0.035, 0.045)
 #: joist centres, metres
 SPACINGS = (0.45, 0.60)
+#: bar-free pad half-width around the spawn point, metres: the base env's reset puts the robot within +-0.5 m of it
+#: at any yaw, and the largest footprint radius is ~0.55 m, so no foot starts inside a bar
+SPAWN_PAD = 1.1
 #: scan look-ahead beyond the stance footprint, metres (one bar spacing's third)
 SCAN_MARGIN = 0.15
 
@@ -52,6 +55,7 @@ class JoistBarsTerrainCfg(SubTerrainCfg):
     axis: str = "x"
     #: fixed bar height (overrides the difficulty ramp; used by the pass/fail test)
     bar_height: float | None = None
+    pad: float = SPAWN_PAD
 
     def function(self, difficulty: float, spec: mujoco.MjSpec, rng: np.random.Generator) -> TerrainOutput:
         body = spec.body("terrain")
@@ -63,10 +67,12 @@ class JoistBarsTerrainCfg(SubTerrainCfg):
         along, across = (0, 1) if self.axis == "x" else (1, 0)
         L = self.size[along]
         c = self.size[along] / 2
-        # the origin (spawn) sits midway between two bars
+        # bars at half-spacing offsets from the origin (spawn), none within the pad
         n = int(np.floor((L / 2) / self.spacing))
         for k in range(-n, n):
             x = c + (k + 0.5) * self.spacing
+            if abs(x - c) < self.pad:
+                continue
             size = [0.0, 0.0, h / 2]
             size[along] = w / 2
             size[across] = self.size[across] / 2
@@ -85,7 +91,7 @@ def joist_sub_terrains(bar_height: float | None = None) -> dict[str, JoistBarsTe
             for a in ("x", "y") for s in SPACINGS}
 
 
-def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_resolution: float = 0.03,
+def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_resolution: float | None = 0.03,
                  scan_size: float | None = None, bar_height: float | None = None, **base) -> ManagerBasedRlEnvCfg:
     """The base env on joists. ``bar_height`` fixes every bar (test); None ramps it with the terrain level.
 
@@ -108,11 +114,12 @@ def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_res
         side = 1.2 * ctx.s
     sensors = []
     for s_ in cfg.scene.sensors:
-        if isinstance(s_, RayCastSensorCfg) and s_.name.startswith("terrain_scan"):
+        # scan_resolution None keeps the base task's scan (to test a base-task policy on joists)
+        if scan_resolution is not None and isinstance(s_, RayCastSensorCfg) and s_.name.startswith("terrain_scan"):
             s_ = replace(s_, pattern=GridPatternCfg(size=(side, side), resolution=scan_resolution))
         sensors.append(s_)
     cfg.scene.sensors = tuple(sensors)
-    ctx.scan = {"size": side, "resolution": scan_resolution}
+    ctx.scan = {"size": side, "resolution": scan_resolution} if scan_resolution is not None else None
 
     if not actor_height_scan:
         cfg.observations["actor"].terms.pop("height_scan", None)
