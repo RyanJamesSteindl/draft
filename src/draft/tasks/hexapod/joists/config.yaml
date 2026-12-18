@@ -1,0 +1,7 @@
+# Per-run config for the hexapod_joists task (hexapod-sim M6). Keys override runner_cfg.py defaults.
+task: hexapod_joists
+run_name: hexapod_joists
+env_kwargs:
+  robot_xml: ../generated/hexapod_h0/hexapod_h0.xml
+  terrain_scan_fix: all
+  actor_height_scan: true

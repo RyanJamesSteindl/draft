@@ -16,3 +16,5 @@ tasks:
     package: quadruped/velocity
   hexapod:
     package: hexapod
+  hexapod_joists:
+    package: hexapod/joists
