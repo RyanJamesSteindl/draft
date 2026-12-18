@@ -2,8 +2,10 @@
 
 The base hexapod env on a terrain of joist-like bars (box primitives) on a flat floor: bars 35-45 mm wide at 450 or
 600 mm centres (the common ceiling-joist spacings), across x or across y (the robot is omnidirectional), height
-rising with the terrain level. Sizes are absolute: the joists are the same for every design. mjlab's terrain-level
-curriculum (terrain_levels_vel, kept by the base env as ``ctx.base_curriculum``) moves robots up levels as they cross.
+rising with the terrain level. Sizes are absolute: the joists are the same for every design. The terrain-level
+curriculum is ``terrain_levels_across``: mjlab's terrain_levels_vel with distance measured across the bars only
+(M6, 18 Dec 2026: with the straight-line distance, robots commanded along the bars were promoted without crossing
+any; training levels read 4.5-7 cm while the fixed-height test found about 3 cm).
 
 Two switches for the obstacle study:
 
@@ -22,10 +24,12 @@ from dataclasses import dataclass, replace
 
 import mujoco
 import numpy as np
+import torch
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.sensor import GridPatternCfg, RayCastSensorCfg
 from mjlab.tasks.velocity import mdp
+from mjlab.tasks.velocity.mdp.velocity_command import UniformVelocityCommand
 from mjlab.terrains.terrain_generator import SubTerrainCfg, TerrainGeometry, TerrainOutput
 from mjlab.terrains.utils import make_plane
 
@@ -85,6 +89,52 @@ class JoistBarsTerrainCfg(SubTerrainCfg):
         return TerrainOutput(origin=origin, geometries=geoms)
 
 
+def terrain_levels_across(env, env_ids: torch.Tensor, command_name: str, asset_cfg=None,
+                          promotion_fraction: float = 0.8, min_commanded_distance: float = 1.0) -> dict[str, torch.Tensor]:
+    """mjlab's ``terrain_levels_vel`` with both distances taken across the bars of each env's column.
+
+    Walked: |displacement along the bar normal| since the episode start. Commanded: |world-frame commanded
+    displacement along the normal| plus, for episodes that ended early, the current command's normal component times
+    the time left (as mjlab does). Envs commanded less than ``min_commanded_distance`` across the bars are neither
+    promoted nor demoted (no evidence either way). Promotion needs ``promotion_fraction`` of the commanded crossing
+    (capped at half the tile); demotion, less than half of it.
+    """
+    robot = env.scene["robot" if asset_cfg is None else asset_cfg.name]
+    terrain = env.scene.terrain
+    gen = terrain.cfg.terrain_generator
+    cmd = env.command_manager.get_term(command_name)
+    assert isinstance(cmd, UniformVelocityCommand)
+    subs = list(gen.sub_terrains.values())
+    normal_idx = torch.tensor([0 if getattr(c, "axis", "x") == "x" else 1 for c in subs], device=env.device)
+    k = normal_idx[terrain.terrain_types[env_ids]]                      # 0: bars cross x, 1: bars cross y
+
+    walked = (robot.data.root_link_pos_w[env_ids, :2] - cmd.episode_start_pos_w[env_ids]).gather(1, k[:, None])[:, 0].abs()
+    heading = robot.data.heading_w[env_ids]
+    vx, vy = cmd.vel_command_b[env_ids, 0], cmd.vel_command_b[env_ids, 1]
+    vel_w = torch.stack([torch.cos(heading) * vx - torch.sin(heading) * vy,
+                         torch.sin(heading) * vx + torch.cos(heading) * vy], dim=-1)
+    time_left = (env.max_episode_length_s - env.episode_length_buf[env_ids] * env.step_dt).clamp(min=0.0)
+    commanded = (cmd.commanded_displacement_w[env_ids].gather(1, k[:, None])[:, 0].abs()
+                 + vel_w.gather(1, k[:, None])[:, 0].abs() * time_left)
+
+    enough = commanded >= min_commanded_distance
+    move_up = enough & (walked > torch.clamp(commanded * promotion_fraction, max=gen.size[0] / 2))
+    move_down = enough & (walked < commanded * 0.5) & ~move_up
+    if env.common_step_counter == 0:                                   # spawn pose, not a walked-to one
+        move_up = torch.zeros_like(move_up)
+        move_down = torch.zeros_like(move_down)
+    terrain.update_env_origins(env_ids, move_up, move_down)
+
+    levels = terrain.terrain_levels.float()
+    out = {"mean": levels.mean(), "max": levels.max(),
+           "promoted": move_up.float().sum(), "judged": enough.float().sum()}
+    for i, name in enumerate(gen.sub_terrains):
+        m = terrain.terrain_types == i
+        if m.any():
+            out[name] = levels[m].mean()
+    return out
+
+
 def joist_sub_terrains(bar_height: float | None = None) -> dict[str, JoistBarsTerrainCfg]:
     """Four columns: bars across x or y, at 450 or 600 mm centres."""
     return {f"joists_{a}_{int(s * 1000)}": JoistBarsTerrainCfg(proportion=0.25, axis=a, spacing=s, bar_height=bar_height)
@@ -127,5 +177,6 @@ def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_res
 
     cfg.terminations["out_of_terrain_bounds"] = TerminationTermCfg(func=mdp.out_of_terrain_bounds)
     if not play and bar_height is None:
-        cfg.curriculum["terrain_levels"] = ctx.base_curriculum["terrain_levels"]
+        base_term = ctx.base_curriculum["terrain_levels"]
+        cfg.curriculum["terrain_levels"] = replace(base_term, func=terrain_levels_across)
     return cfg
