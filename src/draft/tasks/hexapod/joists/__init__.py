@@ -7,7 +7,16 @@ curriculum is ``terrain_levels_across``: mjlab's terrain_levels_vel with distanc
 (M6, 18 Dec 2026: with the straight-line distance, robots commanded along the bars were promoted without crossing
 any; training levels read 4.5-7 cm while the fixed-height test found about 3 cm).
 
-Two switches for the obstacle study:
+Three switches for the obstacle study:
+
+* ``climb`` (default False; M6 step 1, 19 Dec 2026): drop the base task's flat-ground limits on stepping height.
+  The base foot_clearance term pulls every swing foot to a fixed 6 cm above the ground directly under it (the
+  sphere's centre; ~3 cm under the sole), penalising higher lifts too; the trained shelf robot lifted its sole
+  1.4 cm (median) and stalled at 3-5 cm bars. ``climb`` replaces it with ``swing_terrain_clearance``: one-sided,
+  the swing foot's sole kept ``CLIMB_MARGIN`` above the highest terrain within ``CLIMB_LOOK`` of it (a per-foot
+  grid scan, ``foot_climb_scan``), no cost for lifting higher. It also drops the trunk vertical-velocity penalty
+  (lin_vel_z: stepping up needs the trunk to rise). The tripod rhythm weight is a run-config value
+  (gait_reward_weight).
 
 * ``actor_height_scan`` (default True): False drops the terrain scan from the actor's observations
   (proprioception only); the critic keeps it (asymmetric actor-critic).
@@ -27,17 +36,27 @@ import numpy as np
 import torch
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
-from mjlab.sensor import GridPatternCfg, RayCastSensorCfg
+from mjlab.managers.reward_manager import RewardTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.sensor import GridPatternCfg, ObjRef, RayCastSensorCfg, TerrainHeightSensorCfg
 from mjlab.tasks.velocity import mdp
 from mjlab.tasks.velocity.mdp.velocity_command import UniformVelocityCommand
 from mjlab.terrains.terrain_generator import SubTerrainCfg, TerrainGeometry, TerrainOutput
 from mjlab.terrains.utils import make_plane
 
 from draft.tasks.hexapod.base_env import make_base_env_cfg
+from draft.tasks.hexapod.legs import FOOT_SITES
 from draft.tasks.hexapod.runner_cfg import make_runner_cfg  # noqa: F401  (task API)
 
-#: bar height at terrain level 0 and at the top level, metres (absolute)
+#: bar height at terrain level 0 and at the top level, metres (absolute); with ``climb`` the top is CLIMB_TOP
 BAR_HEIGHT_RANGE = (0.02, 0.16)
+#: top bar height with ``climb`` (M6 target: over half the nominal standing height, 0.09-0.13 m for the M6 designs)
+CLIMB_TOP = 0.20
+#: ``climb``: sole clearance kept above the highest terrain near a swing foot, metres
+CLIMB_MARGIN = 0.02
+#: ``climb``: half-width of the square looked at around each foot (yaw-aligned), metres; ray spacing CLIMB_RES
+CLIMB_LOOK = 0.10
+CLIMB_RES = 0.025
 #: timber widths, metres (35 x 90/120, 45 x 140)
 BAR_WIDTH_RANGE = (0.035, 0.045)
 #: joist centres, metres
@@ -87,6 +106,21 @@ class JoistBarsTerrainCfg(SubTerrainCfg):
             geoms.append(TerrainGeometry(geom=g, color=(0.80, 0.62, 0.36, 1.0)))       # timber
         origin = np.array([self.size[0] / 2, self.size[1] / 2, 0.0])
         return TerrainOutput(origin=origin, geometries=geoms)
+
+
+def swing_terrain_clearance(env, sensor_name: str, contact_name: str, foot_radius: float, margin: float,
+                            asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    """Sum over swing feet of max(0, foot_radius + margin - clearance) x horizontal foot speed.
+
+    ``clearance``: the foot centre's height above the highest terrain within the foot's ``foot_climb_scan`` square.
+    One-sided: no cost for lifting higher (the base foot_clearance term also penalises that).
+    """
+    robot = env.scene[asset_cfg.name]
+    clear = env.scene[sensor_name].data.heights                                   # [B, 6]
+    swing = ~env.scene[contact_name].data.found.reshape(clear.shape).bool()
+    speed = torch.norm(robot.data.site_lin_vel_w[:, asset_cfg.site_ids, :2], dim=-1)
+    short = torch.clamp(foot_radius + margin - clear, min=0.0)
+    return torch.sum(short * speed * swing, dim=1)
 
 
 def terrain_levels_across(env, env_ids: torch.Tensor, command_name: str, asset_cfg=None,
@@ -142,14 +176,18 @@ def joist_sub_terrains(bar_height: float | None = None) -> dict[str, JoistBarsTe
 
 
 def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_resolution: float | None = 0.03,
-                 scan_size: float | None = None, bar_height: float | None = None, **base) -> ManagerBasedRlEnvCfg:
+                 scan_size: float | None = None, bar_height: float | None = None, climb: bool = False,
+                 **base) -> ManagerBasedRlEnvCfg:
     """The base env on joists. ``bar_height`` fixes every bar (test); None ramps it with the terrain level.
 
     Other kwargs pass straight to ``make_base_env_cfg``.
     """
     cfg, ctx = make_base_env_cfg(play=play, **base)
     gen = cfg.scene.terrain.terrain_generator
-    gen = replace(gen, sub_terrains=joist_sub_terrains(bar_height), curriculum=True,
+    subs = joist_sub_terrains(bar_height)
+    if climb:
+        subs = {k: replace(v, bar_height_range=(BAR_HEIGHT_RANGE[0], CLIMB_TOP)) for k, v in subs.items()}
+    gen = replace(gen, sub_terrains=subs, curriculum=True,
                   num_cols=4, num_rows=10, color_scheme="none")
     cfg.scene.terrain.terrain_generator = gen
     cfg.scene.terrain.max_init_terrain_level = 0
@@ -174,6 +212,21 @@ def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_res
     if not actor_height_scan:
         cfg.observations["actor"].terms.pop("height_scan", None)
     ctx.actor_height_scan = actor_height_scan
+
+    ctx.climb = climb
+    if climb:
+        look = GridPatternCfg(size=(2 * CLIMB_LOOK, 2 * CLIMB_LOOK), resolution=CLIMB_RES)
+        cfg.scene.sensors = cfg.scene.sensors + (TerrainHeightSensorCfg(
+            name="foot_climb_scan", frame=tuple(ObjRef(type="site", name=f, entity="robot") for f in FOOT_SITES),
+            pattern=look, ray_alignment="yaw", max_distance=1.0, exclude_parent_body=True,
+            include_geom_groups=(0,), reduction="min"),)
+        old = cfg.rewards.pop("foot_clearance")
+        cfg.rewards["swing_terrain_clearance"] = RewardTermCfg(
+            func=swing_terrain_clearance, weight=old.weight,
+            params={"sensor_name": "foot_climb_scan", "contact_name": "feet_ground_contact",
+                    "foot_radius": ctx.foot_radius, "margin": CLIMB_MARGIN,
+                    "asset_cfg": SceneEntityCfg("robot", site_names=FOOT_SITES)})
+        cfg.rewards.pop("lin_vel_z", None)
 
     cfg.terminations["out_of_terrain_bounds"] = TerminationTermCfg(func=mdp.out_of_terrain_bounds)
     if not play and bar_height is None:
