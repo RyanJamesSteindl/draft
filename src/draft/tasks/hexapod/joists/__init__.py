@@ -18,6 +18,20 @@ Three switches for the obstacle study:
   (lin_vel_z: stepping up needs the trunk to rise). The tripod rhythm weight is a run-config value
   (gait_reward_weight).
 
+* ``body_collision`` (default False; M6, 19 Dec 2026): the hexapod entity (the quadruped's ``_TERRAIN_COLLISION``)
+  lets only the foot spheres touch the terrain; shanks, thighs, motors and the trunk passed through the bars (seen in
+  the M6 videos). True makes the leg links, motors and the trunk mesh collide with the terrain too (not with the
+  robot: they carry ``BODY_BIT`` as affinity only, which the joists terrain has in its contype and the feet do not),
+  and ``body_terrain_contact`` charges each such part touching the terrain (trunk x2) in place of the base task's
+  upper_leg_contact (which could never fire). Old runs are replayed with it off.
+
+* ``progress`` (default False; M6, 19 Dec 2026): stopping at a bar kept 85-88 % of the reward per second
+  (scripts/stall_check.py, docs/learnings.md): the speed kernel was wide (std 0.39 m/s against 0.26 m/s commands) and
+  the rhythm, air-time and body-height terms paid a robot stepping in place. True: speed tracking on xy only with the
+  std x ``PROGRESS_STD_SCALE``; the tripod rhythm, air-time and body-height terms multiplied by that same kernel;
+  ``foot_stumble`` charges each foot touching a near-vertical face (|normal z| < ``STUMBLE_NZ``); with ``climb``,
+  the swing clearance cost no longer scales with foot speed (a foot held against a face cost nothing).
+
 * ``actor_height_scan`` (default True): False drops the terrain scan from the actor's observations
   (proprioception only); the critic keeps it (asymmetric actor-critic).
 * ``scan_resolution`` / ``scan_size``: the torso terrain scan's grid. The base task's 1.6 x 1.0 m at 0.10 m can miss
@@ -38,7 +52,8 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
-from mjlab.sensor import GridPatternCfg, ObjRef, RayCastSensorCfg, TerrainHeightSensorCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg, GridPatternCfg, ObjRef, RayCastSensorCfg, TerrainHeightSensorCfg
+from mjlab.utils.spec_config import CollisionCfg
 from mjlab.tasks.velocity import mdp
 from mjlab.tasks.velocity.mdp.velocity_command import UniformVelocityCommand
 from mjlab.terrains.terrain_generator import SubTerrainCfg, TerrainGeometry, TerrainOutput
@@ -57,6 +72,18 @@ CLIMB_MARGIN = 0.02
 #: ``climb``: half-width of the square looked at around each foot (yaw-aligned), metres; ray spacing CLIMB_RES
 CLIMB_LOOK = 0.10
 CLIMB_RES = 0.025
+#: ``body_collision``: non-foot robot geoms that touch the terrain (the XML's *_detail geoms stay visual-only)
+LEG_PART_GEOMS = (r".*_yaw_mount_link_motor", r".*_yaw_link_(link|motor)", r".*_pitch_link_(link|motor)",
+                  r".*_upper_leg_link_(link|motor)", r".*_lower_leg_link_link")
+TRUNK_GEOMS = (r"torso_link_mesh",)
+#: collision bit carried by the joists terrain (contype) and the non-foot robot geoms (conaffinity only)
+BODY_BIT = 2
+#: ``progress``: speed-tracking std as a share of the base task's
+PROGRESS_STD_SCALE = 0.5
+#: ``progress``: a foot contact whose normal has |z| below this is on a face (stumble)
+STUMBLE_NZ = 0.5
+#: ``progress``: weight per stumbling foot, per second
+STUMBLE_WEIGHT = -0.5
 #: timber widths, metres (35 x 90/120, 45 x 140)
 BAR_WIDTH_RANGE = (0.035, 0.045)
 #: joist centres, metres
@@ -83,6 +110,7 @@ class JoistBarsTerrainCfg(SubTerrainCfg):
     def function(self, difficulty: float, spec: mujoco.MjSpec, rng: np.random.Generator) -> TerrainOutput:
         body = spec.body("terrain")
         floor = make_plane(body, self.size, 0.0, center_zero=False)[0]
+        floor.contype = 1 | BODY_BIT                   # feet (bit 1) as before; non-foot parts with body_collision
         geoms = [TerrainGeometry(geom=floor, color=(0.78, 0.76, 0.72, 1.0))]   # plasterboard
         h0, h1 = self.bar_height_range
         h = float(self.bar_height) if self.bar_height is not None else h0 + difficulty * (h1 - h0)
@@ -103,13 +131,14 @@ class JoistBarsTerrainCfg(SubTerrainCfg):
             pos[along] = x
             pos[across] = self.size[across] / 2
             g = body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=size, pos=pos)
+            g.contype = 1 | BODY_BIT
             geoms.append(TerrainGeometry(geom=g, color=(0.80, 0.62, 0.36, 1.0)))       # timber
         origin = np.array([self.size[0] / 2, self.size[1] / 2, 0.0])
         return TerrainOutput(origin=origin, geometries=geoms)
 
 
 def swing_terrain_clearance(env, sensor_name: str, contact_name: str, foot_radius: float, margin: float,
-                            asset_cfg: SceneEntityCfg) -> torch.Tensor:
+                            asset_cfg: SceneEntityCfg, speed_scaled: bool = True) -> torch.Tensor:
     """Sum over swing feet of max(0, foot_radius + margin - clearance) x horizontal foot speed.
 
     ``clearance``: the foot centre's height above the highest terrain within the foot's ``foot_climb_scan`` square.
@@ -120,7 +149,43 @@ def swing_terrain_clearance(env, sensor_name: str, contact_name: str, foot_radiu
     swing = ~env.scene[contact_name].data.found.reshape(clear.shape).bool()
     speed = torch.norm(robot.data.site_lin_vel_w[:, asset_cfg.site_ids, :2], dim=-1)
     short = torch.clamp(foot_radius + margin - clear, min=0.0)
+    if not speed_scaled:
+        return torch.sum(short * swing, dim=1)
     return torch.sum(short * speed * swing, dim=1)
+
+
+def _track_kernel(env, command_name: str, std: float) -> torch.Tensor:
+    """exp(-|v_cmd - v|^2 / std^2) on the trunk's horizontal velocity (trunk frame); no vertical term."""
+    robot = env.scene["robot"]
+    cmd = env.command_manager.get_command(command_name)
+    err = torch.sum(torch.square(cmd[:, :2] - robot.data.root_link_lin_vel_b[:, :2]), dim=1)
+    return torch.exp(-err / std ** 2)
+
+
+def track_lin_vel_xy(env, command_name: str, std: float) -> torch.Tensor:
+    """Speed tracking on the horizontal velocity only (stepping up needs vertical trunk speed)."""
+    return _track_kernel(env, command_name, std)
+
+
+def progress_gated(env, inner, inner_params: dict, command_name: str, std: float) -> torch.Tensor:
+    """``inner`` (a reward function) times the speed-tracking kernel: paid only while the robot makes the
+    commanded progress, so stepping in place in front of an obstacle earns little."""
+    return inner(env, **inner_params) * _track_kernel(env, command_name, std)
+
+
+def body_terrain_contact(env, leg_sensor: str, trunk_sensor: str) -> torch.Tensor:
+    """Number of non-foot leg parts touching the terrain, plus 2 if the trunk does."""
+    legs = env.scene[leg_sensor].data.found
+    trunk = env.scene[trunk_sensor].data.found
+    return (legs > 0).float().sum(dim=1) + 2.0 * (trunk > 0).any(dim=1).float()
+
+
+def foot_stumble(env, sensor_name: str, nz: float) -> torch.Tensor:
+    """Number of feet touching the terrain on a near-vertical face (contact normal |z| < ``nz``)."""
+    d = env.scene[sensor_name].data
+    on = d.found > 0                                                    # [B, 6]
+    side = d.normal[..., 2].abs() < nz
+    return (on & side).float().sum(dim=1)
 
 
 def terrain_levels_across(env, env_ids: torch.Tensor, command_name: str, asset_cfg=None,
@@ -177,7 +242,7 @@ def joist_sub_terrains(bar_height: float | None = None) -> dict[str, JoistBarsTe
 
 def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_resolution: float | None = 0.03,
                  scan_size: float | None = None, bar_height: float | None = None, climb: bool = False,
-                 **base) -> ManagerBasedRlEnvCfg:
+                 body_collision: bool = False, progress: bool = False, **base) -> ManagerBasedRlEnvCfg:
     """The base env on joists. ``bar_height`` fixes every bar (test); None ramps it with the terrain level.
 
     Other kwargs pass straight to ``make_base_env_cfg``.
@@ -225,8 +290,44 @@ def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_res
             func=swing_terrain_clearance, weight=old.weight,
             params={"sensor_name": "foot_climb_scan", "contact_name": "feet_ground_contact",
                     "foot_radius": ctx.foot_radius, "margin": CLIMB_MARGIN,
-                    "asset_cfg": SceneEntityCfg("robot", site_names=FOOT_SITES)})
+                    "asset_cfg": SceneEntityCfg("robot", site_names=FOOT_SITES), "speed_scaled": not progress})
         cfg.rewards.pop("lin_vel_z", None)
+
+    ctx.body_collision = body_collision
+    if body_collision:
+        robot = cfg.scene.entities["robot"]
+        parts = CollisionCfg(geom_names_expr=LEG_PART_GEOMS + TRUNK_GEOMS, contype=0, conaffinity=BODY_BIT,
+                             condim=3, priority=0, disable_other_geoms=False)
+        cfg.scene.entities["robot"] = replace(robot, collisions=tuple(robot.collisions) + (parts,))
+        cfg.scene.sensors = cfg.scene.sensors + tuple(
+            ContactSensorCfg(name=n, primary=ContactMatch(mode="geom", pattern=pat, entity="robot"),
+                             secondary=ContactMatch(mode="body", pattern="terrain"),
+                             fields=("found",), reduce="none", num_slots=1)
+            for n, pat in (("leg_terrain_contact", LEG_PART_GEOMS), ("trunk_terrain_contact", TRUNK_GEOMS)))
+        old = cfg.rewards.pop("upper_leg_contact")
+        cfg.rewards["body_terrain_contact"] = RewardTermCfg(
+            func=body_terrain_contact, weight=old.weight,
+            params={"leg_sensor": "leg_terrain_contact", "trunk_sensor": "trunk_terrain_contact"})
+
+    ctx.progress = progress
+    if progress:
+        tr = cfg.rewards["track_linear_velocity"]
+        std = float(tr.params["std"]) * PROGRESS_STD_SCALE
+        cfg.rewards["track_linear_velocity"] = RewardTermCfg(
+            func=track_lin_vel_xy, weight=tr.weight, params={"command_name": "twist", "std": std})
+        for k in ("tripod_contact", "air_time", "base_height"):
+            t = cfg.rewards.get(k)
+            if t is not None:
+                cfg.rewards[k] = RewardTermCfg(func=progress_gated, weight=t.weight,
+                                               params={"inner": t.func, "inner_params": dict(t.params),
+                                                       "command_name": "twist", "std": std})
+        cfg.scene.sensors = cfg.scene.sensors + (ContactSensorCfg(
+            name="feet_terrain_normal",
+            primary=ContactMatch(mode="geom", pattern=(r".*_lower_leg_link_sphere",), entity="robot"),
+            secondary=ContactMatch(mode="body", pattern="terrain"),
+            fields=("found", "force", "normal"), reduce="maxforce", num_slots=1),)
+        cfg.rewards["foot_stumble"] = RewardTermCfg(
+            func=foot_stumble, weight=STUMBLE_WEIGHT, params={"sensor_name": "feet_terrain_normal", "nz": STUMBLE_NZ})
 
     cfg.terminations["out_of_terrain_bounds"] = TerminationTermCfg(func=mdp.out_of_terrain_bounds)
     if not play and bar_height is None:
