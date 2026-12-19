@@ -7,7 +7,7 @@ curriculum is ``terrain_levels_across``: mjlab's terrain_levels_vel with distanc
 (M6, 18 Dec 2026: with the straight-line distance, robots commanded along the bars were promoted without crossing
 any; training levels read 4.5-7 cm while the fixed-height test found about 3 cm).
 
-Three switches for the obstacle study:
+Switches for the obstacle study:
 
 * ``climb`` (default False; M6 step 1, 19 Dec 2026): drop the base task's flat-ground limits on stepping height.
   The base foot_clearance term pulls every swing foot to a fixed 6 cm above the ground directly under it (the
@@ -31,6 +31,14 @@ Three switches for the obstacle study:
   std x ``PROGRESS_STD_SCALE``; the tripod rhythm, air-time and body-height terms multiplied by that same kernel;
   ``foot_stumble`` charges each foot touching a near-vertical face (|normal z| < ``STUMBLE_NZ``); with ``climb``,
   the swing clearance cost no longer scales with foot speed (a foot held against a face cost nothing).
+
+* ``bar_curriculum`` (default False; M6, 20 Dec 2026): terrain levels from bars crossed (``terrain_levels_bars``)
+  in place of distance across the bars. With distance, the 1.1 m bar-free spawn pad let robots be promoted without
+  reaching a bar: circ_jsb trained to level 5.8 (bars ~12 cm) and crossed nothing above level 1 (4 cm).
+
+* ``cross_bonus`` (default False; M6, 20 Dec 2026): ``bar_cross_bonus`` pays ``CROSS_BONUS`` once per new own-tile
+  bar crossed in the commanded direction (furthest bar per side; back-and-forth pays once). Crossing a 7 cm bar paid
+  about 4 % more per second than stalling in front of it (stall_check, circ_jsb).
 
 * ``actor_height_scan`` (default True): False drops the terrain scan from the actor's observations
   (proprioception only); the critic keeps it (asymmetric actor-critic).
@@ -84,6 +92,14 @@ PROGRESS_STD_SCALE = 0.5
 STUMBLE_NZ = 0.5
 #: ``progress``: weight per stumbling foot, per second
 STUMBLE_WEIGHT = -0.5
+#: ``cross_bonus``: reward per new bar crossed in the commanded direction (reward units, not per second). 3.0 = what
+#: a stall costs in about 2 s (stall_check, circ_jsb: approach 4.1-4.8 /s, stalled 2.6-3.2 /s)
+CROSS_BONUS = 3.0
+#: a bar counts as crossed once the trunk is this far past its centre line (m)
+CROSS_MARGIN = 0.10
+#: ``bar_curriculum``: promote after this many commanded crossings in an episode; demote after none when the command
+#: asked for at least this many
+CURRICULUM_BARS = 2
 #: timber widths, metres (35 x 90/120, 45 x 140)
 BAR_WIDTH_RANGE = (0.035, 0.045)
 #: joist centres, metres
@@ -234,6 +250,119 @@ def terrain_levels_across(env, env_ids: torch.Tensor, command_name: str, asset_c
     return out
 
 
+
+class _BarProgress:
+    """Per env: own-tile bars crossed this episode in the commanded direction (shared by ``bar_cross_bonus`` and
+    ``terrain_levels_bars``; updated at most once per env step).
+
+    A bar is crossed when the trunk is ``CROSS_MARGIN`` past its centre line, counted outward from the spawn on each
+    side. Only the furthest bar reached on each side counts (stepping back and forth over one bar counts once). A new
+    bar counts when the command's world-frame component across the bars points the way the robot crossed; a bar
+    crossed against or without such a command is marked reached and never pays.
+    """
+
+    def __init__(self, env):
+        terrain = env.scene.terrain
+        gen = terrain.cfg.terrain_generator
+        subs = list(gen.sub_terrains.values())
+        offs = []
+        for c in subs:
+            ax = 0 if getattr(c, "axis", "x") == "x" else 1
+            half = gen.size[ax] / 2
+            n = int(np.floor(half / c.spacing))
+            offs.append([(k + 0.5) * c.spacing for k in range(-n, n) if abs((k + 0.5) * c.spacing) >= c.pad])
+        m = max(len(o) for o in offs)
+        self.offs = torch.full((len(subs), m), float("nan"), device=env.device)
+        for i, o in enumerate(offs):
+            self.offs[i, :len(o)] = torch.tensor(o, device=env.device)
+        pos = torch.where(self.offs > 0, self.offs, torch.full_like(self.offs, float("inf")))   # nan > 0 is False
+        self.second = pos.sort(dim=1).values[:, CURRICULUM_BARS - 1] + CROSS_MARGIN   # distance to cross N bars ahead
+        self.normal = torch.tensor([0 if getattr(c, "axis", "x") == "x" else 1 for c in subs], device=env.device)
+        n_env = env.num_envs
+        self.best = torch.zeros(n_env, 2, dtype=torch.long, device=env.device)        # furthest bar reached: + side, - side
+        self.crossed = torch.zeros(n_env, dtype=torch.long, device=env.device)        # commanded crossings this episode
+        self.new = torch.zeros(n_env, dtype=torch.long, device=env.device)
+        self.step = -1
+
+    def update(self, env, command_name: str) -> None:
+        if env.common_step_counter == self.step:
+            return
+        self.step = env.common_step_counter
+        terrain = env.scene.terrain
+        robot = env.scene["robot"]
+        cmd = env.command_manager.get_term(command_name)
+        fresh = env.episode_length_buf <= 1                                     # first step of an episode
+        self.best[fresh] = 0
+        self.crossed[fresh] = 0
+        typ = terrain.terrain_types
+        k = self.normal[typ]
+        r = (robot.data.root_link_pos_w[:, :2] - terrain.env_origins[:, :2]).gather(1, k[:, None])[:, 0]
+        offs = self.offs[typ]
+        n_pos = ((offs > 0) & (r[:, None] > offs + CROSS_MARGIN)).sum(1)
+        n_neg = ((offs < 0) & (r[:, None] < offs - CROSS_MARGIN)).sum(1)
+        h = robot.data.heading_w
+        vx, vy = cmd.vel_command_b[:, 0], cmd.vel_command_b[:, 1]
+        vel_w = torch.stack([torch.cos(h) * vx - torch.sin(h) * vy, torch.sin(h) * vx + torch.cos(h) * vy], dim=-1)
+        c_n = vel_w.gather(1, k[:, None])[:, 0]
+        new_pos = (n_pos - self.best[:, 0]).clamp(min=0) * (c_n > 0.05)
+        new_neg = (n_neg - self.best[:, 1]).clamp(min=0) * (c_n < -0.05)
+        self.best[:, 0] = torch.maximum(self.best[:, 0], n_pos)
+        self.best[:, 1] = torch.maximum(self.best[:, 1], n_neg)
+        self.new = new_pos + new_neg
+        self.crossed += self.new
+
+
+def _bar_progress(env, command_name: str) -> _BarProgress:
+    bp = getattr(env, "_joist_bar_progress", None)
+    if bp is None:
+        bp = _BarProgress(env)
+        env._joist_bar_progress = bp
+    bp.update(env, command_name)
+    return bp
+
+
+def bar_cross_bonus(env, command_name: str) -> torch.Tensor:
+    """New own-tile bars crossed this step in the commanded direction, divided by the step (the reward manager
+    multiplies by dt), so the weight is the reward per bar."""
+    return _bar_progress(env, command_name).new.float() / env.step_dt
+
+
+def terrain_levels_bars(env, env_ids: torch.Tensor, command_name: str, asset_cfg=None) -> dict[str, torch.Tensor]:
+    """Terrain levels from bars crossed (M6, 20 Dec 2026). ``terrain_levels_across`` promoted on distance; the
+    bar-free spawn pad (``SPAWN_PAD``) let a robot commanded 1.0-1.4 m across reach 80 % without meeting a bar, and
+    circ_jsb climbed to level 5.8 while crossing nothing above level 1. Promote: at least ``CURRICULUM_BARS``
+    commanded crossings this episode. Demote: none, when the commanded walk across the bars (as
+    ``terrain_levels_across`` measures it) reached the ``CURRICULUM_BARS``-th bar. Otherwise no change."""
+    del asset_cfg
+    bp = _bar_progress(env, command_name)
+    terrain = env.scene.terrain
+    gen = terrain.cfg.terrain_generator
+    cmd = env.command_manager.get_term(command_name)
+    robot = env.scene["robot"]
+    k = bp.normal[terrain.terrain_types[env_ids]]
+    heading = robot.data.heading_w[env_ids]
+    vx, vy = cmd.vel_command_b[env_ids, 0], cmd.vel_command_b[env_ids, 1]
+    vel_w = torch.stack([torch.cos(heading) * vx - torch.sin(heading) * vy,
+                         torch.sin(heading) * vx + torch.cos(heading) * vy], dim=-1)
+    time_left = (env.max_episode_length_s - env.episode_length_buf[env_ids] * env.step_dt).clamp(min=0.0)
+    commanded = (cmd.commanded_displacement_w[env_ids].gather(1, k[:, None])[:, 0].abs()
+                 + vel_w.gather(1, k[:, None])[:, 0].abs() * time_left)
+    crossed = bp.crossed[env_ids]
+    move_up = crossed >= CURRICULUM_BARS
+    move_down = (crossed == 0) & (commanded >= bp.second[terrain.terrain_types[env_ids]])
+    if env.common_step_counter == 0:
+        move_up = torch.zeros_like(move_up)
+        move_down = torch.zeros_like(move_down)
+    terrain.update_env_origins(env_ids, move_up, move_down)
+    levels = terrain.terrain_levels.float()
+    out = {"mean": levels.mean(), "max": levels.max(), "promoted": move_up.float().sum(),
+           "demoted": move_down.float().sum(), "bars_crossed": crossed.float().mean()}
+    for i, name in enumerate(gen.sub_terrains):
+        m = terrain.terrain_types == i
+        if m.any():
+            out[name] = levels[m].mean()
+    return out
+
 def joist_sub_terrains(bar_height: float | None = None) -> dict[str, JoistBarsTerrainCfg]:
     """Four columns: bars across x or y, at 450 or 600 mm centres."""
     return {f"joists_{a}_{int(s * 1000)}": JoistBarsTerrainCfg(proportion=0.25, axis=a, spacing=s, bar_height=bar_height)
@@ -242,7 +371,8 @@ def joist_sub_terrains(bar_height: float | None = None) -> dict[str, JoistBarsTe
 
 def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_resolution: float | None = 0.03,
                  scan_size: float | None = None, bar_height: float | None = None, climb: bool = False,
-                 body_collision: bool = False, progress: bool = False, **base) -> ManagerBasedRlEnvCfg:
+                 body_collision: bool = False, progress: bool = False, bar_curriculum: bool = False,
+                 cross_bonus: bool = False, **base) -> ManagerBasedRlEnvCfg:
     """The base env on joists. ``bar_height`` fixes every bar (test); None ramps it with the terrain level.
 
     Other kwargs pass straight to ``make_base_env_cfg``.
@@ -329,8 +459,15 @@ def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_res
         cfg.rewards["foot_stumble"] = RewardTermCfg(
             func=foot_stumble, weight=STUMBLE_WEIGHT, params={"sensor_name": "feet_terrain_normal", "nz": STUMBLE_NZ})
 
+    ctx.cross_bonus = cross_bonus
+    if cross_bonus:
+        cfg.rewards["bar_cross_bonus"] = RewardTermCfg(func=bar_cross_bonus, weight=CROSS_BONUS,
+                                                       params={"command_name": "twist"})
+
     cfg.terminations["out_of_terrain_bounds"] = TerminationTermCfg(func=mdp.out_of_terrain_bounds)
+    ctx.bar_curriculum = bar_curriculum
     if not play and bar_height is None:
         base_term = ctx.base_curriculum["terrain_levels"]
-        cfg.curriculum["terrain_levels"] = replace(base_term, func=terrain_levels_across)
+        cfg.curriculum["terrain_levels"] = replace(
+            base_term, func=terrain_levels_bars if bar_curriculum else terrain_levels_across)
     return cfg
