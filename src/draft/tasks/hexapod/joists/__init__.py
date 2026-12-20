@@ -47,6 +47,9 @@ Switches for the obstacle study:
   minimum stance it fell short by). The minimum stance is derived, not tuned: ``gait_duty`` / the speed table's top
   step rate, the shortest stance the gait clock ever asks for (0.21 s on the shelf robot). Contact is read through
   ``contact_by_leg`` (mjlab's ``feet_slip`` indexes raw sensor order and the foot centre).
+  ``stance_grip_from`` (default 0 = from the start): the iteration at which both costs switch on (weights 0 before,
+  via gait.reward_weight_stages). On from iteration 0 (circ_jsg, 21 Dec) a random policy's taps and slides cost more
+  than walking earned and it learned to stand still; circ_jsx had learned to climb by ~1500 iterations (level 5.6).
 
 * ``actor_height_scan`` (default True): False drops the terrain scan from the actor's observations
   (proprioception only); the critic keeps it (asymmetric actor-critic).
@@ -76,7 +79,10 @@ from mjlab.terrains.terrain_generator import SubTerrainCfg, TerrainGeometry, Ter
 from mjlab.terrains.utils import make_plane
 
 from draft.tasks.hexapod.base_env import make_base_env_cfg
-from draft.tasks.hexapod.gait import contact_by_leg
+from mjlab.managers.curriculum_manager import CurriculumTermCfg
+
+from draft.tasks.hexapod.gait import contact_by_leg, reward_weight_stages
+from draft.tasks.quadruped.runner_cfg import QuadrupedLocomotionRunnerCfg
 from draft.tasks.hexapod.legs import FOOT_SITES
 from draft.tasks.hexapod.runner_cfg import make_runner_cfg  # noqa: F401  (task API)
 
@@ -412,7 +418,7 @@ def joist_sub_terrains(bar_height: float | None = None) -> dict[str, JoistBarsTe
 def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_resolution: float | None = 0.03,
                  scan_size: float | None = None, bar_height: float | None = None, climb: bool = False,
                  body_collision: bool = False, progress: bool = False, bar_curriculum: bool = False,
-                 cross_bonus: bool = False, stance_grip: bool = False, **base) -> ManagerBasedRlEnvCfg:
+                 cross_bonus: bool = False, stance_grip: bool = False, stance_grip_from: int = 0, **base) -> ManagerBasedRlEnvCfg:
     """The base env on joists. ``bar_height`` fixes every bar (test); None ramps it with the terrain level.
 
     Other kwargs pass straight to ``make_base_env_cfg``.
@@ -517,6 +523,14 @@ def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_res
         cfg.rewards["short_stance"] = RewardTermCfg(
             func=short_stance, weight=SHORT_STANCE_WEIGHT,
             params={"sensor_name": "feet_ground_contact", "min_stance": ctx.min_stance})
+        ctx.stance_grip_from = int(stance_grip_from)
+        if stance_grip_from > 0 and not play:
+            at = int(stance_grip_from) * QuadrupedLocomotionRunnerCfg.num_steps_per_env
+            full = {"stance_slip": SLIP_WEIGHT, "short_stance": SHORT_STANCE_WEIGHT}
+            for name in full:
+                cfg.rewards[name].weight = 0.0
+            cfg.curriculum["stance_grip"] = CurriculumTermCfg(
+                func=reward_weight_stages, params={"stages": {n: [(0, 0.0), (at, w)] for n, w in full.items()}})
 
     cfg.terminations["out_of_terrain_bounds"] = TerminationTermCfg(func=mdp.out_of_terrain_bounds)
     ctx.bar_curriculum = bar_curriculum
