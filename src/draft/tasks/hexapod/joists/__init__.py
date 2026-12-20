@@ -40,6 +40,14 @@ Switches for the obstacle study:
   bar crossed in the commanded direction (furthest bar per side; back-and-forth pays once). Crossing a 7 cm bar paid
   about 4 % more per second than stalling in front of it (stall_check, circ_jsb).
 
+* ``stance_grip`` (default False; M6, 20 Dec 2026): circ_jsx's feet did not stay planted (docs/learnings.md): 37-44 %
+  of contacts were taps under 0.1 s, fewer than 3 feet were down 41-48 % of the time, and at 10 cm the feet scraped up
+  the bar faces. True adds ``stance_slip`` (``SLIP_WEIGHT`` x the summed speed of each down foot's sphere bottom, 3D,
+  so scraping up a face counts) and ``short_stance`` (``SHORT_STANCE_WEIGHT`` per lift-off x the fraction of the
+  minimum stance it fell short by). The minimum stance is derived, not tuned: ``gait_duty`` / the speed table's top
+  step rate, the shortest stance the gait clock ever asks for (0.21 s on the shelf robot). Contact is read through
+  ``contact_by_leg`` (mjlab's ``feet_slip`` indexes raw sensor order and the foot centre).
+
 * ``actor_height_scan`` (default True): False drops the terrain scan from the actor's observations
   (proprioception only); the critic keeps it (asymmetric actor-critic).
 * ``scan_resolution`` / ``scan_size``: the torso terrain scan's grid. The base task's 1.6 x 1.0 m at 0.10 m can miss
@@ -68,6 +76,7 @@ from mjlab.terrains.terrain_generator import SubTerrainCfg, TerrainGeometry, Ter
 from mjlab.terrains.utils import make_plane
 
 from draft.tasks.hexapod.base_env import make_base_env_cfg
+from draft.tasks.hexapod.gait import contact_by_leg
 from draft.tasks.hexapod.legs import FOOT_SITES
 from draft.tasks.hexapod.runner_cfg import make_runner_cfg  # noqa: F401  (task API)
 
@@ -100,6 +109,10 @@ CROSS_MARGIN = 0.10
 #: ``bar_curriculum``: promote after this many commanded crossings in an episode; demote after none when the command
 #: asked for at least this many
 CURRICULUM_BARS = 2
+#: ``stance_grip`` weights, set so circ_jsx's measured shuffle costs about 1 /s each (NUC check, 20 Dec: slip 0.85-1.2 /s,
+#: short stance 1.1 /s at -0.07) and circ_jst's walk 0.5 + 0.17 /s; short_stance uses the sensor's substep contact time
+SLIP_WEIGHT = -1.0
+SHORT_STANCE_WEIGHT = -0.07
 #: timber widths, metres (35 x 90/120, 45 x 140)
 BAR_WIDTH_RANGE = (0.035, 0.045)
 #: joist centres, metres
@@ -327,6 +340,33 @@ def bar_cross_bonus(env, command_name: str) -> torch.Tensor:
     return _bar_progress(env, command_name).new.float() / env.step_dt
 
 
+def stance_slip(env, sensor_name: str, foot_radius: float, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    """Cost: summed speed (m/s) of each down foot's lowest material point (centre velocity + w x (0, 0, -r))."""
+    asset = env.scene[asset_cfg.name]
+    down = contact_by_leg(env, sensor_name).reshape(env.num_envs, -1) > 0
+    v = asset.data.site_lin_vel_w[:, asset_cfg.site_ids]
+    w = asset.data.site_ang_vel_w[:, asset_cfg.site_ids]
+    r = torch.zeros_like(v)
+    r[..., 2] = -foot_radius
+    vb = v + torch.cross(w, r, dim=-1)
+    return (vb.norm(dim=-1) * down).sum(-1)
+
+
+def short_stance(env, sensor_name: str, min_stance: float) -> torch.Tensor:
+    """Cost per lift-off: the fraction of ``min_stance`` (s) the contact that just ended fell short by, summed over
+    feet; divided by the step so the reward manager's x dt leaves it per event."""
+    down = contact_by_leg(env, sensor_name).reshape(env.num_envs, -1) > 0
+    held = contact_by_leg(env, sensor_name, "last_contact_time").reshape(env.num_envs, -1)
+    prev = getattr(env, "_joist_prev_down", None)
+    if prev is None or prev.shape != down.shape:
+        prev = down.clone()
+    prev = torch.where((env.episode_length_buf <= 1).unsqueeze(-1), down, prev)
+    lift = prev & ~down
+    short = ((min_stance - held).clamp(min=0.0) / min_stance) * lift
+    env._joist_prev_down = down.clone()
+    return short.sum(-1) / env.step_dt
+
+
 def terrain_levels_bars(env, env_ids: torch.Tensor, command_name: str, asset_cfg=None) -> dict[str, torch.Tensor]:
     """Terrain levels from bars crossed (M6, 20 Dec 2026). ``terrain_levels_across`` promoted on distance; the
     bar-free spawn pad (``SPAWN_PAD``) let a robot commanded 1.0-1.4 m across reach 80 % without meeting a bar, and
@@ -372,7 +412,7 @@ def joist_sub_terrains(bar_height: float | None = None) -> dict[str, JoistBarsTe
 def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_resolution: float | None = 0.03,
                  scan_size: float | None = None, bar_height: float | None = None, climb: bool = False,
                  body_collision: bool = False, progress: bool = False, bar_curriculum: bool = False,
-                 cross_bonus: bool = False, **base) -> ManagerBasedRlEnvCfg:
+                 cross_bonus: bool = False, stance_grip: bool = False, **base) -> ManagerBasedRlEnvCfg:
     """The base env on joists. ``bar_height`` fixes every bar (test); None ramps it with the terrain level.
 
     Other kwargs pass straight to ``make_base_env_cfg``.
@@ -463,6 +503,20 @@ def make_env_cfg(*, play: bool = False, actor_height_scan: bool = True, scan_res
     if cross_bonus:
         cfg.rewards["bar_cross_bonus"] = RewardTermCfg(func=bar_cross_bonus, weight=CROSS_BONUS,
                                                        params={"command_name": "twist"})
+
+    ctx.stance_grip = stance_grip
+    if stance_grip:
+        rates = (base.get("speed_table") or {}).get("step_rate")
+        if not rates:
+            raise ValueError("stance_grip derives the minimum stance from speed_table.step_rate; none given")
+        ctx.min_stance = float(base.get("gait_duty", 0.5)) / max(rates)
+        cfg.rewards["stance_slip"] = RewardTermCfg(
+            func=stance_slip, weight=SLIP_WEIGHT,
+            params={"sensor_name": "feet_ground_contact", "foot_radius": ctx.foot_radius,
+                    "asset_cfg": SceneEntityCfg("robot", site_names=FOOT_SITES)})
+        cfg.rewards["short_stance"] = RewardTermCfg(
+            func=short_stance, weight=SHORT_STANCE_WEIGHT,
+            params={"sensor_name": "feet_ground_contact", "min_stance": ctx.min_stance})
 
     cfg.terminations["out_of_terrain_bounds"] = TerminationTermCfg(func=mdp.out_of_terrain_bounds)
     ctx.bar_curriculum = bar_curriculum
